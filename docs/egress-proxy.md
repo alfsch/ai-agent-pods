@@ -64,6 +64,19 @@ as an upstream HTTP filter (it does not see the upstream address) and the RBAC n
 registered), and not reading the page of `DnsCacheConfig`, where the field is. The filter was added in a recent release;
 it works in 1.40.2, which is the version tested, so keep the pin.
 
+**Allowlist as `virtual_hosts` instead of RBAC** (tested, same image and run options). Three virtual hosts: `tunnel` with
+`name:443` domains (the `connect_matcher` route and a `/` route), `plain` with `name` and `name:80` domains (a `/` route
+only, so a `CONNECT` to port 80 finds no route), and a catch-all `*` with `direct_response: 403`; wildcards are `*.x:443`
+and `*.x`. The RBAC filter is dropped, the rest (dynamic forward proxy, `resolved_address_filter`) is unchanged. Result: the
+whole client matrix passes with the same status codes, a name resolving to `10.0.2.2` gets `503` for HTTP and `CONNECT`,
+`http://pypi.org:8080` and `CONNECT pypi.org:80` are refused, host names are matched case-insensitively (`PyPI.org` works),
+and `pythonhosted.org` itself is refused when only `*.pythonhosted.org` is listed (g3proxy's `child_match` allows the parent
+as well; list both in either design if the parent is needed). A trailing dot (`pypi.org.`) is refused (fail closed) in both
+variants. As with RBAC, a different `Host` header on a plain request does not matter, the URL decides. The list is domains,
+not a regular expression, so the launcher needs no escaping, but every name appears twice or three times (`x`, `x:80`,
+`x:443`), and an entry has to be added in both the `tunnel` and the `plain` host. This is the better of the two Envoy
+variants for a generated file.
+
 Remaining costs of Envoy: the allowlist is a regular expression inside generated YAML (the launcher must escape it), the
 configuration is long (about 100 lines, below), memory was not measured, and a block of a private address shows as `503`.
 
