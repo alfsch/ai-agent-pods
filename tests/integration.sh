@@ -197,12 +197,20 @@ step inner-chown-to-another-uid inner_chown
 inner_build() { printf "FROM %s\nRUN echo built > /built\n" "$IMG" > Dockerfile && docker build -q -t itest-build . >/dev/null && [ "$(docker run --rm itest-build cat /built)" = built ]; }
 step inner-docker-build inner_build
 compose_up() { printf "services:\n  s:\n    image: %s\n    command: [\"echo\", \"compose-ok\"]\n" "$IMG" > compose.yaml
-  local out up down; out="$(docker compose up --abort-on-container-exit 2>&1)"; up=$?
-  docker compose down >/dev/null 2>&1; down=$?
-  [ "$up" = 0 ] && [ "$down" = 0 ] && grep -q compose-ok <<<"$out"; }
+  local out up dout down; out="$(docker compose up --abort-on-container-exit 2>&1)"; up=$?
+  dout="$(docker compose down 2>&1)"; down=$?
+  if [ "$up" = 0 ] && [ "$down" = 0 ] && grep -q compose-ok <<<"$out"; then return 0; fi
+  # say why: step prints the last lines of what a failed check writes
+  printf "%s\n" "$out" "$dout" "compose up exit $up, down exit $down"; return 1; }
 step inner-docker-compose compose_up
 '
 SESSION_OUT="$WORK/session.out"
+# The sidecar is gone when the session ends, so follow its log while it runs; it is shown if a step fails (a daemon that
+# drops a request says so there and nowhere else).
+SIDECAR_LOG="$WORK/sidecar.log"
+( for _ in $(seq 1 180); do _id="$(docker ps -q --filter label=agent-pod.run | head -n1)"
+    [ -z "$_id" ] || { docker logs -f "$_id" >"$SIDECAR_LOG" 2>&1; break; }; sleep 1; done ) &
+BG_PIDS+=("$!")
 run_launcher DOCKER=1 -- bash -c "$POD_SCRIPT" bash "${INNER_IMAGES[@]}" >"$SESSION_OUT" 2>&1; rc=$?
 if [ "$rc" = 0 ]; then ok "session exits 0"; else fail "session exits 0 (got $rc)"; fi
 session_failed=$([ "$rc" = 0 ] || echo 1)
@@ -213,7 +221,8 @@ while IFS= read -r line; do
   esac
 done <"$SESSION_OUT"
 [ "$(grep -c '^STEP ' "$SESSION_OUT")" -ge 8 ] || { fail "session ran all its steps"; session_failed=1; }
-[ -z "$session_failed" ] || { echo "  session output:"; tail -n 60 "$SESSION_OUT" | indent; }
+[ -z "$session_failed" ] || { echo "  session output:"; tail -n 60 "$SESSION_OUT" | indent
+  echo "  sidecar log:"; tail -n 60 "$SIDECAR_LOG" 2>&1 | indent; }
 grep '^TIMING ' "$SESSION_OUT" | sed 's/^TIMING /     (/; s/$/)/'
 
 section "exit code of the pod is the exit code of the launcher"
