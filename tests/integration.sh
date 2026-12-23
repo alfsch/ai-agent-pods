@@ -71,12 +71,13 @@ BG_PIDS=()
 # before is what the tests left behind. Sessions of other users of this daemon, starting or ending, do not matter.
 # Fails when any listing fails: an empty list from a broken Docker must not look like "nothing left".
 _snap() {   # _snap <docker command> <prefix>
-  local a b c d
+  local a b c d e
   a="$($1 ps -a --filter label=agent-pod.run --format 'sidecar {{.Names}}' 2>/dev/null)" || return 1
   b="$($1 ps -a --filter name=agent-pod-run- --format 'pod {{.Names}}' 2>/dev/null)" || return 1
   c="$($1 network ls --filter name=agent-pod-net- --format 'network {{.Name}}' 2>/dev/null)" || return 1
   d="$($1 volume ls --filter name=agent-pod-certs- --format 'volume {{.Name}}' 2>/dev/null)" || return 1
-  printf '%s\n%s\n%s\n%s\n' "$a" "$b" "$c" "$d" | sed "/^\$/d;s/^/$2/"
+  e="$($1 network ls --filter name=agent-pod-int- --filter name=agent-pod-ext- --format 'network {{.Name}}' 2>/dev/null)" || return 1
+  printf '%s\n%s\n%s\n%s\n%s\n' "$a" "$b" "$c" "$d" "$e" | sed "/^\$/d;s/^/$2/"
 }
 # both daemons when there are two: a leak on the rootful one counts as much as one on the default
 snapshot() {
@@ -97,8 +98,10 @@ CACHE_VOL="agent-pod-docker-$CACHE_HASH"
 # characters, as the launcher requires), so that concurrent runs on one daemon cannot touch each other's.
 PRUNE_VOL="agent-pod-docker-$(printf '%s' "$WORK" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-16)"
 
+CANARY_NAME="agent-pod-canary-$$"   # the server of the NET=allow isolation probe (a container in the daemon's network namespace)
 cleanup() {
   local p
+  docker rm -f "$CANARY_NAME" >/dev/null 2>&1   # an interrupted run must not leave a server listening on the daemon host
   for p in ${BG_PIDS[@]+"${BG_PIDS[@]}"}; do kill "$p" 2>/dev/null; done
   wait 2>/dev/null
   sd volume rm "$CACHE_VOL" "$PRUNE_VOL" >/dev/null 2>&1
@@ -230,6 +233,83 @@ grep '^TIMING ' "$SESSION_OUT" | sed 's/^TIMING /     (/; s/$/)/'
 section "exit code of the pod is the exit code of the launcher"
 run_launcher DOCKER=1 -- sh -c 'exit 7' >"$WORK/exit.out" 2>&1; rc=$?
 if [ "$rc" = 7 ]; then ok "pod exit 7 -> launcher exit 7"; else fail "pod exit 7 -> launcher exit 7 (got $rc)"; tail -n 20 "$WORK/exit.out" | indent; fi
+
+section "session: NET=allow (egress proxy: only the listed hosts, in a real pod)"
+# localhost is a listed name that resolves to a non-public address: the proxy must refuse it (checked in its log, which says why),
+# which needs no outside host. The canary is a server on the host's own 0.0.0.0: the pod must not reach it around the proxy.
+NA_OUT="$WORK/netallow.out"; NA_FAIL0=$FAIL; NA_DONE="$PROJ/netallow.done"
+CANARY_PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("", 0)); print(s.getsockname()[1])' 2>/dev/null)"
+# The canary runs as a container with --network host, i.e. in the network namespace of the daemon, where the pod's bridge is: a rootless
+# daemon has its own, and a server started on this host would then be unreachable for any pod and the probe would prove nothing.
+if [ -n "$CANARY_PORT" ]; then docker run -d --rm --network host --name "$CANARY_NAME" agent-pod:claude python3 -m http.server "$CANARY_PORT" --bind 0.0.0.0 >/dev/null 2>&1 || CANARY_PORT=; fi
+start_launcher NET=allow NET_ALLOW="pypi.org *.pypi.org *.pythonhosted.org localhost" -- bash -c '
+p() { local n="$1" c rc; shift; c="$(curl -s -m 25 -o /dev/null -w "%{http_code}/%{http_connect}" "$@" 2>/dev/null)"; rc=$?; echo "$n $c rc=$rc"; }
+echo "proxy-env $HTTPS_PROXY $https_proxy $NODE_USE_ENV_PROXY"
+p https-allowed https://pypi.org/simple/
+p http-allowed http://pypi.org/
+p https-denied https://example.org/
+# wildcard entry (the Copilot CLI list has one): subdomains match, the apex and a name that only ends in the same letters do not
+p wildcard-sub https://files.pythonhosted.org/
+# plain HTTP needs an origin whose own answer is not a 403 (files.pythonhosted.org says 403 itself), so this one is a redirect that only the origin sends
+p wildcard-sub-http http://test.pypi.org/
+p wildcard-apex https://pythonhosted.org/
+p wildcard-lookalike https://xpythonhosted.org/
+p http-denied http://example.org/
+p https-ip-literal https://1.1.1.1/
+p http-ip-literal http://1.1.1.1/
+p https-other-port https://pypi.org:8443/
+p connect-port-80 -p http://pypi.org/
+p direct-by-name --noproxy "*" https://pypi.org/
+p direct-by-ip --noproxy "*" https://1.1.1.1/
+p private-name-http --noproxy "" http://localhost/
+p private-name-connect --noproxy "" https://localhost/
+# the agents are Node programs: fetch uses the proxy variables only with NODE_USE_ENV_PROXY=1, and how it speaks CONNECT to the proxy is
+# not what curl does (an update of the node image or of Envoy could break this and nothing above would show it)
+nf() { node -e "fetch(process.argv[1], {signal: AbortSignal.timeout(25000)}).then(r => console.log(process.argv[2], r.status)).catch(() => console.log(process.argv[2], \"failed\"))" "$1" "$2"; }
+nf https://pypi.org/simple/ node-allowed
+nf https://example.org/ node-denied
+getent hosts example.org >/dev/null 2>&1 && echo dns-answers || echo dns-silent
+claude --version >/dev/null 2>&1 && echo agent-starts || echo agent-fails
+touch netallow.done; sleep 300' >"$NA_OUT" 2>&1
+for _ in $(seq 1 240); do [ -e "$NA_DONE" ] && break; sleep 0.5; done
+# This session's resources only: the launcher's run id starts with its pid (LP), so a session of someone else on this daemon cannot
+# be picked up, and the network is the one the pod is attached to, not one found by its name.
+NA_PROXY="$(docker ps -q --filter "name=agent-pod-proxy-$LP-")"; NA_POD="$(docker ps -q --filter "name=agent-pod-run-$LP-")"
+NA_NET="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$NA_POD" 2>/dev/null | tr -d ' ')"
+NA_SCOPE_OK=
+if [ -n "$NA_PROXY" ] && [ -n "$NA_POD" ] && [ "$(wc -w <<<"$NA_PROXY")" -eq 1 ] && [ "$(wc -w <<<"$NA_POD")" -eq 1 ] && [[ "$NA_NET" == "agent-pod-int-$LP-"* ]]; then NA_SCOPE_OK=1; fi
+# the proxy writes its access log in batches: wait for the line that tells why localhost was refused
+for _ in $(seq 1 30); do NA_LOG="$(docker logs "$NA_PROXY" 2>&1 || true)"; grep -q 'dns_resolution_failure{address_denied}' <<<"$NA_LOG" && break; sleep 1; done
+# The first address of the pod's network: where the gateway would be (the bridge has none in isolated mode).
+NA_SUBNET="$(docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "$NA_NET" 2>/dev/null)"
+NA_GW="$(python3 -c 'import ipaddress, sys; print(ipaddress.ip_network(sys.argv[1]).network_address + 1)' "$NA_SUBNET" 2>/dev/null)"
+NA_CANARY="$(docker exec "$NA_POD" curl -s -m 5 --noproxy '*' -o /dev/null -w '%{http_code}' "http://$NA_GW:$CANARY_PORT/" 2>/dev/null)"
+kill -TERM "$LP" 2>/dev/null; wait "$LP" 2>/dev/null
+na() { grep -qE "$1" "$NA_OUT"; }
+check "NET=allow: the pod gets the proxy variables"            na '^proxy-env http://proxy:3128 http://proxy:3128 1$'
+check "NET=allow: a wildcard entry lets a subdomain through (HTTPS)"  na '^wildcard-sub [0-9]+/200 rc=0$'
+check "NET=allow: a wildcard entry lets a subdomain through (HTTP)"   na '^wildcard-sub-http 301/000 rc=0$'
+check "NET=allow: a wildcard entry does not cover the apex"           na '^wildcard-apex 000/403 rc=56$'
+check "NET=allow: a wildcard entry does not match a name that merely ends alike" na '^wildcard-lookalike 000/403 rc=56$'
+check "NET=allow: HTTPS to a listed host works"                na '^https-allowed 200/200 rc=0$'
+check "NET=allow: plain HTTP to a listed host works"           na '^http-allowed (200|301)/000 rc=0$'
+check "NET=allow: HTTPS to another host is refused by the proxy (CONNECT 403)" na '^https-denied 000/403 rc=56$'
+check "NET=allow: plain HTTP to another host gets 403"         na '^http-denied 403/000 rc=0$'
+check "NET=allow: an IP address is refused (HTTPS and HTTP)"   bash -c "grep -qE '^https-ip-literal 000/403 ' '$NA_OUT' && grep -qE '^http-ip-literal 403/000 ' '$NA_OUT'"
+check "NET=allow: a listed host on another port is refused by the proxy (CONNECT 403)" na '^https-other-port 000/403 '
+check "NET=allow: CONNECT to port 80 is refused by the proxy (CONNECT 403)" na '^connect-port-80 000/403 '
+check "NET=allow: without the proxy there is no way out (name and IP)" bash -c "grep -qE '^direct-by-name 000/000 rc=[1-9]' '$NA_OUT' && grep -qE '^direct-by-ip 000/000 rc=[1-9]' '$NA_OUT'"
+check "NET=allow: a listed name that resolves to a non-public address is refused (503)" bash -c "grep -qE '^private-name-http 503/000 ' '$NA_OUT' && grep -qE '^private-name-connect 000/503 ' '$NA_OUT'"
+check "NET=allow: ... and the proxy's log says it was the address (address_denied), not a failed connection" grep -q 'dns_resolution_failure{address_denied}' <<<"$NA_LOG"
+check "NET=allow: Node's fetch works to a listed host through the proxy" na '^node-allowed 200$'
+check "NET=allow: Node's fetch to another host fails"           na '^node-denied failed$'
+check "NET=allow: the pod has no DNS of its own"               na '^dns-silent$'
+check "NET=allow: the probes ran against this session's own proxy, pod and network" test -n "$NA_SCOPE_OK"
+check "NET=allow: a server on the host is not reachable around the proxy (bridge address)" test -n "$NA_SCOPE_OK" -a -n "$CANARY_PORT" -a -n "$NA_GW" -a "$NA_CANARY" = 000
+check "NET=allow: ... and the canary does run in the daemon's namespace" bash -c "[ -n '$CANARY_PORT' ] && [ \"\$(docker exec '$CANARY_NAME' curl -s -m 5 -o /dev/null -w '%{http_code}' 'http://127.0.0.1:$CANARY_PORT/')\" = 200 ]"
+check "NET=allow: the agent starts"                            na '^agent-starts$'
+docker rm -f "$CANARY_NAME" >/dev/null 2>&1 || true
+[ "$FAIL" = "$NA_FAIL0" ] || { echo "  NET=allow session output:"; indent <"$NA_OUT"; echo "  proxy log:"; printf '%s\n' "$NA_LOG" | tail -n 30 | indent; echo "  canary: port '$CANARY_PORT' gateway '$NA_GW' answer '$NA_CANARY'"; }
 
 section "cache (DOCKER_CACHE=1)"
 CACHE_IMG=

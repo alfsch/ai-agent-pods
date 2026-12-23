@@ -43,6 +43,18 @@
       "versioningTemplate": "docker"
     },
     {
+      "description": "Keep the digest-pinned Envoy image of the NET=allow egress proxy in the launcher current; the tag has a prefix, so its version is read with a regular expression",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^agent-pod$/"
+      ],
+      "matchStrings": [
+        "PROXY_IMAGE=\"(?<depName>envoyproxy/envoy):(?<currentValue>distroless-v[\\d.]+)@(?<currentDigest>sha256:[a-f0-9]{64})\""
+      ],
+      "datasourceTemplate": "docker",
+      "versioningTemplate": "regex:^distroless-v(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)$"
+    },
+    {
       "description": "Keep the digest-pinned cosign image that install.sh verifies the base signature with current",
       "customType": "regex",
       "managerFilePatterns": [
@@ -115,6 +127,16 @@
       "description": "Pin the digests of the docker CLI and DIND sidecar images",
       "matchDepNames": [
         "docker"
+      ],
+      "matchDatasources": [
+        "docker"
+      ],
+      "pinDigests": true
+    },
+    {
+      "description": "Pin the digest of the Envoy image of the egress proxy; the integration tests (NET=allow) vouch for an update, the refusal of names that resolve to non-public addresses included",
+      "matchDepNames": [
+        "envoyproxy/envoy"
       ],
       "matchDatasources": [
         "docker"

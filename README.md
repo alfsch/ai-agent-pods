@@ -18,7 +18,7 @@ It is not full isolation:
 
 - ✅ **Outside the launch folder is unreachable.** `~/.ssh`, `~/.aws`, other projects and the host shell are not mounted.
 - ⚠️ **Inside the launch folder is fully exposed.** Any `.env`, `.git/config` or keys in it are readable and writable, and the agent's login is stored on the host (`~/.claude-pod/`, `~/.copilot-pod/`).
-- 🌐 **The network is open, so what the agent can read can be sent anywhere.** The container hides your files from the agent, not from a connection out. There is no egress allowlist yet (proposed in [#41](https://github.com/alfsch/ai-agent-pods/issues/41)); `NET=none` cuts the network, and the agent with it.
+- 🌐 **The network is open, so what the agent can read can be sent anywhere.** The container hides your files from the agent, not from a connection out. `NET=allow` lets only listed hosts through ([egress allowlist](#egress-allowlist-netallow)); `NET=none` cuts the network, and the agent with it.
 - 🚫 **Don't launch from `~` or `/` or other sensitive folders.** That mounts your whole home or filesystem and defeats the point.
 
 ```sh
@@ -134,6 +134,7 @@ All of them are environment variables in front of the launcher:
 |---|---|
 | `PORTS="3000 5173"` | publish ports on `127.0.0.1` (`8080:80` maps a host port to another container port). Bind dev servers to `0.0.0.0` inside the container. |
 | `NET=none` | no network at all (offline build/inspect work; the agent itself cannot reach its API then). Excludes `PORTS` and `DOCKER=1`. |
+| `NET=allow NET_ALLOW="host host"` | only the agent's own hosts and the listed ones are reachable, through a forward proxy (see [Egress allowlist](#egress-allowlist-netallow)). Does not work with `PORTS` or `DOCKER=1` yet. |
 | `MEMORY=4g CPUS=2 PIDS=512` | resource limits (`PIDS` defaults to 4096) |
 | `DOCKER=1` | a throwaway rootless Docker daemon for the session (see below) |
 | `DOCKER_CACHE=1` | keep that daemon's images between sessions, one cache per project |
@@ -172,6 +173,19 @@ A host-level line (no path) is the fallback for the host. `gh` needs a host-leve
 The launcher mounts the file read-only as `/run/agent-pod/git-credentials` and configures a get-only credential helper, so the pod cannot change the file. Whatever it holds is visible to the pod: keep it to the credentials. A file in the project folder or in a directory the pod can write is refused, because the pod could swap it for a symlink to a host file. Separate files per project give you separation; a token the pod can read can be sent anywhere the network allows (the network is open), so use fine-grained tokens with short expiry where possible. See [issue #41](https://github.com/alfsch/ai-agent-pods/issues/41) for details. SSH remotes are not covered.
 
 `uninstall.sh` deletes `~/.config/agent-pod`, and with it the credentials files kept there (after its confirmation): back them up first if you want to keep them.
+
+### Egress allowlist (`NET=allow`)
+
+```sh
+NET=allow NET_ALLOW="pypi.org *.pythonhosted.org registry.npmjs.org github.com" agent-pod claude claude
+```
+
+The pod joins a Docker network that has no route out: no direct connection, no DNS, no UDP, and no address of the host on it (the bridge is created in isolated gateway mode, because an `--internal` network alone still answers at the host's gateway address, so a service listening on the host's `0.0.0.0` could be reached around the proxy; this needs Docker 28 or newer and the session does not start without it). The only way out is a forward proxy ([Envoy](https://hub.docker.com/r/envoyproxy/envoy), a pinned distroless image, read-only, no capabilities) that the launcher starts per session and removes at the end. It lets through the agent's own hosts and the ones in `NET_ALLOW` (space or comma separated; `*.example.org` is every subdomain but not `example.org` itself, so list both when you need both) and refuses everything else: other hosts, IP addresses, other ports than 443 (and 80 for plain HTTP), and a listed name that resolves to a private, loopback or link-local address. `HTTP_PROXY`, `HTTPS_PROXY` (both spellings), `NO_PROXY` and `NODE_USE_ENV_PROXY=1` are set in the pod: what honours them works for the listed hosts, and what ignores them fails, which is the point.
+
+- **What the agent needs:** `claude` allows `api.anthropic.com`, `claude.ai`, `platform.claude.com` and `console.anthropic.com`; `copilot` allows `github.com`, `api.github.com`, `api.githubcopilot.com`, `*.githubcopilot.com` and `copilot-proxy.githubusercontent.com`. The Claude Code list was tried with a login and one prompt; the proxy refused `downloads.claude.ai` (updates, which are off in the pod), `github.com` and `raw.githubusercontent.com` (probably the plugin marketplace and the changelog: add them to `NET_ALLOW` if you install plugins from GitHub) and `http-intake.logs.us5.datadoghq.com` (telemetry, better blocked), none of which mattered for those; the Copilot CLI list was tried with a login and one prompt (a Copilot Business account): 18 requests, none refused, to `api.github.com`, `github.com` and `api`, `telemetry` and `exp` under `business.githubcopilot.com`, all covered by the list (other plans use other subdomains of `githubcopilot.com`, which the wildcard covers). If an agent cannot log in or reach its API, add the host it needs to `NET_ALLOW`. The proxy's log shows which request was refused: `docker logs $(docker ps -q --filter name=agent-pod-proxy-)` while the session runs. `goose` has no hosts of its own, because the model provider is your choice: `NET_ALLOW` is required.
+- **What it does not stop:** the proxy sees the host name of a connection, not what is sent. A listed host that others can write to (a GitHub repository the agent may push to, a storage bucket, a paste service, a dynamic DNS domain) is still a channel for anything the pod can read, and a wildcard over such a domain opens it for all of its names. `registry-1.docker.io` allows every image on Docker Hub. Names that are not listed are not looked up, but a listed one is resolved by the proxy.
+- **Not combined yet:** `PORTS` (an internal network cannot publish ports) and `DOCKER=1` (the sidecar and its containers would need the proxy as well); both are refused with a message. A tool that ignores the proxy variables fails instead of working, so a project that needs one may need `NET_ALLOW` plus its own proxy setting.
+- **A refused request** gives `403` (plain HTTP), "CONNECT tunnel failed" (curl, git), `E403` (npm), a missing version (pip) or `fetch failed` (Node); a listed name that resolves to a private address gives `503`. The agent is told so (`pod-environment.md`) and to ask you for the host instead of working around it.
 
 ### Using Docker inside the pod
 
@@ -219,7 +233,7 @@ The container runs as your uid:gid with `--cap-drop=ALL`, `no-new-privileges` an
 
 **Still exposed:**
 - **The project folder itself**: `.env`, `.git/config` (may carry credentials for private remotes), keys committed by mistake, `node_modules`, sibling worktrees. Don't run it in a folder whose contents you would not trust the AI, or a malicious dependency it installed, to see and modify.
-- **The network**: outbound is open by default, so anything the agent, or a dependency it installed, can read (project files, `.env`, the agent's login) can be sent to any host, and API quota can be burned. `NET=none` cuts it, and the agent itself with it, and excludes `PORTS` and `DOCKER=1`. There is no egress allowlist yet; it is proposed in [#41](https://github.com/alfsch/ai-agent-pods/issues/41). Until then keep secrets out of the project folder, and use `NET=none` for work that does not need the agent's API.
+- **The network**: outbound is open by default, so anything the agent, or a dependency it installed, can read (project files, `.env`, the agent's login) can be sent to any host, and API quota can be burned. `NET=none` cuts it, and the agent itself with it, and excludes `PORTS` and `DOCKER=1`. `NET=allow` limits it to the hosts you list, which makes a leak to an arbitrary host impossible but not a leak to a listed one (see [Egress allowlist](#egress-allowlist-netallow)). Without it, keep secrets out of the project folder, and use `NET=none` for work that does not need the agent's API.
 - **The agent's login**, stored in `~/.claude-pod/`, `~/.copilot-pod/` or `~/.goose-pod/` (separate from any host install, shared across projects).
 - **Shared state links your projects.** The state dirs and the config file are the same for every project, and the pod can write to them. Code running in project A (a prompt-injected agent, a malicious dependency) can leave a hook, a command, an MCP server entry or instructions there, and the agent runs it in your next session in project B, with B mounted. So "other projects are unreachable" holds for files, not for the agent's own settings. If you work with untrusted code, give it its own copy of the state: run it with another `HOME` (`HOME=~/untrusted agent-pod claude ...` uses `~/untrusted/.claude-pod` and `~/untrusted/.config/agent-pod`), and delete that directory afterwards.
 
