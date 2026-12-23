@@ -1,0 +1,154 @@
+# Egress allowlist: the forward proxy (spike for #74)
+
+Result of the spike behind #41. It picks the proxy for `NET=allow` and records what was measured, so that #75 and the
+issues after it start from facts. Everything below was run in a rootless Docker daemon (29.10.1) with the published
+base image (`ghcr.io/alfsch/agent-pod-base`) as the client, not through the launcher: the launcher part is #75.
+
+## Decision
+
+**Squid** (`ubuntu/squid`, maintained by Canonical), pinned by tag and digest:
+
+```
+ubuntu/squid:6.6-24.04_edge@sha256:d9c34c5ab74c6dd41cf1070d9b4221aac072e67e983527ca2d41512958f77506
+```
+
+Squid 6.14 on Ubuntu 24.04 LTS, 338 MB, rebuilt on 2026-11-18. It starts in about a second. Renovate can follow it with a
+regex manager in the same way as the DIND image in the launcher (the digest changes with a rebuild).
+
+Why not the others:
+
+- **tinyproxy** (13 MB, alpine package 1.11.3) has a host filter that would do, but it exits at start with
+  `filter file: Permission denied`, as root and as `nobody`, with the file mounted and with the file baked into the
+  image. Not investigated further. It is the better fit by size, so it is worth another look only if the size of squid
+  becomes a problem.
+- **`ubuntu/squid:7.2-26.04`** (the current stable line) cannot be pulled by a rootless daemon: one layer holds a
+  directory owned by UID 584792, outside the sidecar's subordinate ID range (`failed to Lchown ... invalid argument`).
+  The sidecar of the launcher is rootless too, so do not move to the 26.04 line without testing the pull again.
+- **`ubuntu/squid:latest`** is a build from 2025-11-24 (squid 6.13). Do not use it: the tag is old.
+- There is no `_stable` tag for 24.04; `_edge` is the channel Canonical keeps patched.
+
+## Setup used
+
+An `--internal` network (no route out) for the pod and a normal one for the way out. The proxy is attached to both, the
+pod to the internal one only. The pod reaches the proxy by name.
+
+```
+docker network create --internal agent-pod-int-<run>
+docker network create agent-pod-ext-<run>
+docker run -d --name agent-pod-proxy-<run> --network agent-pod-ext-<run> \
+  --read-only --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
+  --security-opt no-new-privileges \
+  --tmpfs /var/log/squid:mode=1777 --tmpfs /var/spool/squid:mode=1777 --tmpfs /run:mode=1777 \
+  --tmpfs /tmp:mode=1777 --tmpfs /etc/ssl/private \
+  -v <squid.conf>:/etc/squid/squid.conf:ro -v <allowed.txt>:/etc/squid/allowed.txt:ro <image>
+docker network connect --alias proxy agent-pod-int-<run> agent-pod-proxy-<run>
+```
+
+Notes from getting it to run:
+
+- The five capabilities are what the entrypoint needs to drop from root to the `proxy` user (UID 13). A first attempt with
+  no capability at all (and the `tmpfs` mounts at their default mode) exited with status 134; a second one with the five
+  but default `tmpfs` mode could not open its log (`Permission denied`), hence `mode=1777`. Which of the five can be left
+  out was not tried.
+- The image tails its access log to its own stdout, so `docker logs` carries it. A config that sends the access log to
+  `/dev/stdout` makes squid exit silently (it cannot open that device as `proxy`).
+- `via off` only logs a warning (`HTTP requires the use of Via`), so it is left out.
+- Squid tries to open an ICMP socket and logs `FATAL: Unable to open any ICMP sockets` (not fatal). `pinger_enable off`
+  is meant to stop that; it was added after the last full run and is **not verified**.
+- A config file the proxy has to read must be readable by the user inside (the files are not secret).
+
+### `squid.conf`
+
+```
+http_port 3128
+acl allowed dstdomain "/etc/squid/allowed.txt"
+acl SSL_ports port 443
+acl CONNECT method CONNECT
+acl ipliteral dstdom_regex ^[0-9.]+$ ^\[.*\]$
+http_access deny ipliteral
+http_access deny CONNECT !SSL_ports
+http_access allow allowed
+http_access deny all
+access_log /var/log/squid/access.log
+cache deny all
+forwarded_for delete
+pinger_enable off
+```
+
+`allowed.txt` has one entry per line: `pypi.org` matches exactly that host, `.pythonhosted.org` matches the domain and all
+its subdomains.
+
+## What was measured
+
+Client: the base image on the internal network, `HTTP_PROXY` and `HTTPS_PROXY` set to the proxy. The same checks gave
+the same result with an unhardened container (`ubuntu/squid:latest`, squid 6.13), with the hardened container above, and
+with the pinned image (squid 6.14 on 24.04, hardened).
+
+| Check | Result |
+|---|---|
+| plain HTTP to an allowed host (`http://pypi.org`) | works (301) |
+| HTTPS to an allowed host (`pypi.org`, `github.com`) | works (200) |
+| wildcard entry (`.pythonhosted.org`, `files.pythonhosted.org`) | works |
+| plain HTTP to another host | `403` from the proxy |
+| HTTPS to another host | `CONNECT` refused, `403` |
+| HTTPS to an **IP address** through the proxy (`1.1.1.1`) | refused (the `ipliteral` rule) |
+| allowed host on another port (`pypi.org:8443`) | refused (only 443 for `CONNECT`) |
+| a subdomain of an exact entry (`www.github.com` with `github.com`) | refused: write `.github.com` to allow both |
+| bypass: `curl --noproxy '*'` by name | `Could not resolve host` |
+| bypass: by IP address (`1.1.1.1:443`) | `Failed to connect` |
+| bypass: UDP to an outside resolver (`8.8.8.8:53`) | `Network is unreachable` |
+| bypass: the system resolver for an outside name | `Temporary failure in name resolution` |
+
+So a client that ignores the proxy fails closed, and so does DNS: there is no DNS channel from the pod either.
+
+### How clients report a denied host
+
+| Client | What it shows |
+|---|---|
+| `curl` | `CONNECT tunnel failed, response 403` (HTTP: a `403` with squid's error page) |
+| `git` | `unable to access ...: CONNECT tunnel failed, response 403` |
+| `npm` | `E403 403 Forbidden - GET https://...` |
+| `pip` | retries, `ProxyError ... Tunnel connection failed: 403 Forbidden`, then **`Could not find a version that satisfies the requirement ... (from versions: none)`**: the last line is misleading, the warnings above it are the clue |
+| `python` (`urllib`) | `URLError: Tunnel connection failed: 403 Forbidden` |
+| `node` (`fetch`) | see below |
+
+All of them say `403` somewhere, and none says "not in the allowlist": the sentence for `pod-environment.md` (#81) has to
+name `403` and "Tunnel connection failed" as the sign.
+
+### The denied-request log
+
+Squid's access log has one line per request with the result: `1798029960.024 0 172.18.0.3 TCP_DENIED/403 3394 CONNECT
+example.org:443 - HIER_NONE/- text/html` (epoch time, client address, result, method, host and port). A denied request is
+every line with `TCP_DENIED`. That is all #79 needs; the launcher reads it with `docker logs` before it removes the proxy,
+or follows it into a host file for #81.
+
+## Things the launcher must do
+
+- **Set `NODE_USE_ENV_PROXY=1`** in the pod next to the proxy variables. Node 26's `fetch` ignores `HTTPS_PROXY` without
+  it (it then fails closed with `EAI_AGAIN`); with it, an allowed host answers and a denied one gives `fetch failed`. Claude
+  Code and Copilot CLI are Node programs and goose is not: **none of the three agents was tested against the proxy**
+  (that needs a login), so the integration test of #75 has to start each agent through the proxy.
+- **Deny IP literals** in the proxy (done above). Squid also answers a `CONNECT` to an address by looking its name up in
+  reverse DNS and matching that against `dstdomain`, so without the rule an address whose name is on the list would pass.
+- **Map `*.example.org` to `.example.org`**. Squid's `dstdomain` cannot say "subdomains but not the domain itself" without
+  a regular expression; the domain itself is allowed too. State that in the README.
+- Treat `allowed.txt` and the config as generated by the launcher on the host and mounted read-only: the pod must not be
+  able to reach them.
+
+## Residual risks (also for the README)
+
+- The proxy sees the host name of a `CONNECT` and not what is sent. An allowed host that is a CDN or shared service
+  (domain fronting, a GitHub repository the session may write to) can still be a channel.
+- The host list says nothing about which image or repository is fetched: `registry-1.docker.io` allows every image on Docker Hub.
+- Squid's error page for plain HTTP says nothing about an allowlist; it can be replaced (`error_directory`) if a clearer
+  message turns out to matter.
+
+## Not covered by the spike
+
+- **`DOCKER=1` (#78):** the daemon proxy variables, `config.json` `proxies` for builds, inner containers. Not tried.
+- **`PORTS` (#83):** published ports with an internal network. Not tried.
+- **Start-up cost on the launcher's side:** two networks and a container per session; the proxy itself was ready in about a second.
+- **Memory of the proxy:** could not be read from the rootless daemon (`docker stats` showed 0 B).
+- One request (`containers/start`) to the daemon returned `EOF` once during the spike, although the container was started.
+  It is noted because #68 shows the same kind of dropped request on the 29.10.2 sidecar; this was the 29.10.1 daemon, and it
+  happened once, so it proves nothing.
