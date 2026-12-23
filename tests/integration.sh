@@ -262,11 +262,15 @@ getent hosts example.org >/dev/null 2>&1 && echo dns-answers || echo dns-silent
 claude --version >/dev/null 2>&1 && echo agent-starts || echo agent-fails
 touch netallow.done; sleep 300' >"$NA_OUT" 2>&1
 for _ in $(seq 1 240); do [ -e "$NA_DONE" ] && break; sleep 0.5; done
-NA_PROXY="$(docker ps -q --filter name=agent-pod-proxy- | head -n1)"; NA_POD="$(docker ps -q --filter name=agent-pod-run- | head -n1)"
+# This session's resources only: the launcher's run id starts with its pid (LP), so a session of someone else on this daemon cannot
+# be picked up, and the network is the one the pod is attached to, not one found by its name.
+NA_PROXY="$(docker ps -q --filter "name=agent-pod-proxy-$LP-")"; NA_POD="$(docker ps -q --filter "name=agent-pod-run-$LP-")"
+NA_NET="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$NA_POD" 2>/dev/null | tr -d ' ')"
+NA_SCOPE_OK=
+if [ -n "$NA_PROXY" ] && [ -n "$NA_POD" ] && [ "$(wc -w <<<"$NA_PROXY")" -eq 1 ] && [ "$(wc -w <<<"$NA_POD")" -eq 1 ] && [[ "$NA_NET" == "agent-pod-int-$LP-"* ]]; then NA_SCOPE_OK=1; fi
 # the proxy writes its access log in batches: wait for the line that tells why localhost was refused
 for _ in $(seq 1 30); do NA_LOG="$(docker logs "$NA_PROXY" 2>&1 || true)"; grep -q 'dns_resolution_failure{address_denied}' <<<"$NA_LOG" && break; sleep 1; done
 # The first address of the pod's network: where the gateway would be (the bridge has none in isolated mode).
-NA_NET="$(docker network ls -q --filter name=agent-pod-int- | head -n1)"
 NA_SUBNET="$(docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "$NA_NET" 2>/dev/null)"
 NA_GW="$(python3 -c 'import ipaddress, sys; print(ipaddress.ip_network(sys.argv[1]).network_address + 1)' "$NA_SUBNET" 2>/dev/null)"
 NA_CANARY="$(docker exec "$NA_POD" curl -s -m 5 --noproxy '*' -o /dev/null -w '%{http_code}' "http://$NA_GW:$CANARY_PORT/" 2>/dev/null)"
@@ -286,7 +290,8 @@ check "NET=allow: ... and the proxy's log says it was the address (address_denie
 check "NET=allow: Node's fetch works to a listed host through the proxy" na '^node-allowed 200$'
 check "NET=allow: Node's fetch to another host fails"           na '^node-denied failed$'
 check "NET=allow: the pod has no DNS of its own"               na '^dns-silent$'
-check "NET=allow: a server on the host is not reachable around the proxy (bridge address)" test -n "$CANARY_PORT" -a -n "$NA_GW" -a "$NA_CANARY" = 000
+check "NET=allow: the probes ran against this session's own proxy, pod and network" test -n "$NA_SCOPE_OK"
+check "NET=allow: a server on the host is not reachable around the proxy (bridge address)" test -n "$NA_SCOPE_OK" -a -n "$CANARY_PORT" -a -n "$NA_GW" -a "$NA_CANARY" = 000
 check "NET=allow: ... and the canary does run on the host"     bash -c "[ -n '$CANARY_PORT' ] && [ \"\$(curl -s -m 5 -o /dev/null -w '%{http_code}' 'http://127.0.0.1:$CANARY_PORT/')\" = 200 ]"
 check "NET=allow: the agent starts"                            na '^agent-starts$'
 [ -z "${CANARY_PID:-}" ] || { kill "$CANARY_PID" 2>/dev/null; wait "$CANARY_PID" 2>/dev/null; }
