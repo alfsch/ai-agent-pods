@@ -658,6 +658,14 @@ test_net_allow_state_dir() {   # the proxy's configuration is not kept where the
     rc_is 1; in_out 'which the pod can write'; not_logged '^(run |network create)'
   done
   launch NET=allow XDG_STATE_HOME="$CASE/outside" -- true; rc_is 0
+  # a path with `..` through a project directory is resolved once and only the resolved path is used (no `..` reaches Docker)
+  mkdir -p "$PROJ/slot"
+  launch NET=allow XDG_STATE_HOME="$PROJ/slot/../../outside2" -- true; rc_is 0
+  logged '^run -d .* -v [^ ]*/outside2/agent-pod/proxy/run\.[A-Za-z0-9]+/envoy\.yaml:/etc/envoy/envoy\.yaml:ro '
+  not_logged '^run -d .*\.\./'
+  # ... and one that resolves into the project is refused (the link is only seen by the physical path)
+  mkdir -p "$PROJ/real"; ln -s "$PROJ/real" "$CASE/viaresolve"
+  launch NET=allow XDG_STATE_HOME="$CASE/viaresolve/sub/../.." -- true; rc_is 1; in_out 'which the pod can write'
 }
 test_net_allow_planted_symlink() {   # a symlink planted where the configuration is written is an error, and what it points at stays as it was
   setup_case; echo precious > "$CASE/target"
@@ -2912,6 +2920,7 @@ done' tests/published-base-tag.sh || rc=1
   mutate test_net_allow_state_dir '  refuse_writable_file "XDG_STATE_HOME" "$_proxy_root/envoy.yaml"' '  true' || rc=1
   mutate test_net_allow_sequence '"$PROXY_IMAGE" -c /etc/envoy/envoy.yaml --concurrency 2 >/dev/null' '"$PROXY_IMAGE" -c /etc/envoy/envoy.yaml >/dev/null' || rc=1
   mutate test_net_allow_sequence '"$PROXY_IMAGE" -c /etc/envoy/envoy.yaml --concurrency 2 >/dev/null' '"$PROXY_IMAGE" -c /etc/envoy/envoy.yaml --concurrency 200 >/dev/null' || rc=1
+  mutate test_net_allow_state_dir '  _proxy_root="$(cd "$_proxy_root" && pwd -P)" || die "Could not resolve the directory for the proxy configuration."' '  true' || rc=1
   mutants_finish || rc=1
   return $rc
 }

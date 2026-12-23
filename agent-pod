@@ -808,6 +808,11 @@ if [ "${NET:-}" = allow ]; then
   _proxy_root="${XDG_STATE_HOME:-$HOME/.local/state}/agent-pod/proxy"
   mkdir -p "$_proxy_root" || die "Could not create a directory for the proxy configuration."
   refuse_writable_path "XDG_STATE_HOME" "$_proxy_root/envoy.yaml"
+  # Then the physical path, once, and only that is used from here on, and where it lies is what is checked: a path such as
+  # $PWD/slot/../../x passes the check above, and if the pod replaced `slot` with a symlink between the check and the use, the
+  # directory would be made wherever the link leads. A path that is resolved once, with no link and no `..` left in it, cannot be
+  # redirected later.
+  _proxy_root="$(cd "$_proxy_root" && pwd -P)" || die "Could not resolve the directory for the proxy configuration."
   refuse_writable_file "XDG_STATE_HOME" "$_proxy_root/envoy.yaml"
   PROXY_DIR="$(mktemp -d "$_proxy_root/run.XXXXXX")" || die "Could not create a directory for the proxy configuration."
   chmod 755 "$PROXY_DIR"
