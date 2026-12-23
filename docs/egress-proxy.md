@@ -15,7 +15,7 @@ ubuntu/squid:6.6-24.04_edge@sha256:d9c34c5ab74c6dd41cf1070d9b4221aac072e67e98352
 Squid 6.14 on Ubuntu 24.04 LTS, 338 MB, rebuilt on 2026-11-18. It starts in about a second. Renovate can follow it with a
 regex manager in the same way as the DIND image in the launcher (the digest changes with a rebuild).
 
-Why not the others:
+Why not the others (the comparison with Envoy, HAProxy and linkerd2-proxy is in its own section below):
 
 - **tinyproxy** (13 MB, alpine package 1.11.3) has a host filter that would do, but it exits at start with
   `filter file: Permission denied`, as root and as `nobody`, with the file mounted and with the file baked into the
@@ -26,6 +26,51 @@ Why not the others:
   The sidecar of the launcher is rootless too, so do not move to the 26.04 line without testing the pull again.
 - **`ubuntu/squid:latest`** is a build from 2025-11-24 (squid 6.13). Do not use it: the tag is old.
 - There is no `_stable` tag for 24.04; `_edge` is the channel Canonical keeps patched.
+
+## Comparison: Envoy, HAProxy, linkerd2-proxy
+
+The same client matrix, run against each proxy in a hardened container (read-only root, `--cap-drop ALL`,
+`no-new-privileges`) on the same internal network. Squid is the one that passes everything.
+
+| | squid 6.14 (24.04) | Envoy 1.40.2 distroless | HAProxy 3.2.29 alpine | linkerd2-proxy 2.210 |
+|---|---|---|---|---|
+| image, unpacked | 338 MB, has a shell | 171 MB, no shell, user 65532 | 58.6 MB, has a shell | 78.7 MB |
+| runs read-only, non-root | with 5 capabilities added back | with **no** capabilities | with no capabilities | does not start (below) |
+| plain HTTP allow / deny by host | yes | yes | yes | not applicable |
+| HTTPS (`CONNECT`) allow / deny by host | **yes** | **yes** | **no** (below) | not applicable |
+| other port refused (plain HTTP and `CONNECT`) | yes (`Safe_ports`, `SSL_ports`) | yes (in the RBAC regex) | yes | |
+| IP literal refused | yes (`ipliteral` rule) | yes (not in the list) | yes (not in the list) | |
+| **name that resolves to a non-public address refused** | **yes** (`dst` ACL) | **no** (below) | yes (`do-resolve`) | |
+| `Host` header different from the URL | the URL decides, `Host` is kept (not checked further) | the URL decides, `Host` is kept (not checked further) | `400` | |
+| denied-request log | text line, `TCP_DENIED`, from the image's entrypoint | one JSON line per request with `code` and `details: rbac_access_denied_matched_policy[none]`, on stdout | `httplog` line, status `403` | |
+| allowlist as written by the launcher | one name per line (`.example.org` for a domain) | a regular expression inside generated YAML | a regular expression inside the config | |
+
+**Envoy** (`envoyproxy/envoy:distroless-v1.40.2@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded`,
+official, with `contrib` variants). It passed the whole matrix on the first try with a dynamic forward proxy cluster, an
+RBAC filter for the host and port, and the `CONNECT` matcher. It is the better fit on image size, user and the log, and it
+needs no shell. It cannot refuse a name that resolves to a non-public address with its own means: the dynamic forward proxy
+filter says it "assumes that the upstream is trusted"; an RBAC filter as an **upstream** HTTP filter does not see the
+upstream address (a name resolving to `10.0.2.2` still got through, `503`, the connection was attempted), and the RBAC
+network filter is not registered as an upstream filter (`Didn't find a registered implementation`). Closing that hole needs
+something else in front of it, for example a resolver that drops private answers (dnsmasq `stop-dns-rebind`), which is one
+more container. **If Envoy gains an upstream-address check, it is the better choice.**
+
+**HAProxy** (`haproxy:3.2-alpine`, 3.2.29). With `http-request do-resolve` it resolves the name itself, so refusing
+private addresses works (a name resolving to `10.0.2.2` got `403`), and it rejects a `Host` header that disagrees with the
+URL (`400`). It does not terminate a `CONNECT` tunnel: it sends the `CONNECT` on to the destination as an ordinary request,
+the HTTPS server answers with non-HTTP bytes and the client gets `502` (termination flags `PH--`). So it can filter plain
+HTTP only; HTTPS through `HTTPS_PROXY` does not work, which is most of the traffic. (Filtering HTTPS by SNI in `mode tcp`
+works only for traffic that is redirected to it, not for an explicit proxy.) The config also needed the request line (`url`)
+for the `CONNECT` authority: HAProxy normalises the `Host` header and strips `:443`.
+
+**linkerd2-proxy** (`ghcr.io/linkerd/proxy:stable-2.14.10`, proxy 2.210.4) is a service-mesh sidecar, not a forward proxy.
+The image starts `linkerd2-proxy-identity`, which stops with `no end entity directory specified`; started directly the proxy
+refuses to run without identity (`LINKERD2_PROXY_IDENTITY_DISABLED is no longer supported. Identity is must be enabled`) and
+wants the destination and policy services of a Linkerd control plane (Kubernetes). From its design (not tested) it takes
+traffic redirected to it and works from the original destination address, it has no `HTTPS_PROXY` mode, and its egress
+policies are part of the Kubernetes control plane. It is not an option without a cluster.
+
+Not measured for any of them: memory, behaviour under load, and the three agents through the proxy.
 
 ## Setup used
 
