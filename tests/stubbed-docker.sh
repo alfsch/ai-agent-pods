@@ -579,6 +579,9 @@ test_net_allow_config() {   # the proxy's configuration: the agent's hosts and N
   grep -qF -- '"example.org", "example.org:80", "*.example.com", "*.example.com:80"]' "$c" || fail "plain hosts"
   [ "$(grep -c 'example.org' "$c")" = 2 ] || fail "a repeated host (other case) is listed once per virtual host"
   grep -qF -- 'domains: ["*"]' "$c" || fail "catch-all"
+  # no timeout that cuts a long download or stream (Envoy's default route timeout is 15 s, its stream idle time 5 minutes)
+  [ "$(grep -c 'route: {cluster: dfp, timeout: 0s}' "$c")" = 2 ] || fail "the tunnel and plain routes need timeout: 0s"
+  grep -qF -- 'stream_idle_timeout: 3600s' "$c" || fail "no long stream idle time"
   grep -qE -- '^ +resolved_address_filter:$' "$c" || fail "no filter for resolved non-public addresses"
   grep -qF -- 'address_prefix: 10.0.0.0' "$c" || fail "the private ranges are not filtered"
   local plain; plain="$(sed -n '/name: plain/,/name: denied/p' "$c")"
@@ -2861,7 +2864,7 @@ done' tests/published-base-tag.sh || rc=1
   mutate test_net_allow_config '  [ -z "${PROXY_DIR:-}" ] || rm -rf "$PROXY_DIR"' '  true' || rc=1
   mutate test_net_allow_config '    _tun="$_tun${_tun:+, }\"$_h:443\""' '    _tun="$_tun${_tun:+, }\"$_h:443\", \"$_h:80\""' || rc=1
   mutate test_net_allow_config '    _pln="$_pln${_pln:+, }\"$_h\", \"$_h:80\""' '    _pln="$_pln${_pln:+, }\"$_h\", \"$_h:80\", \"$_h:443\""' || rc=1
-  mutate test_net_allow_config $'              - match: {connect_matcher: {}}\n                direct_response: {status: 403}\n              - match: {prefix: "/"}\n                route: {cluster: dfp}\n            - name: denied' $'              - match: {prefix: "/"}\n                route: {cluster: dfp}\n            - name: denied' || rc=1
+  mutate test_net_allow_config $'              - match: {connect_matcher: {}}\n                direct_response: {status: 403}\n              - match: {prefix: "/"}\n                route: {cluster: dfp, timeout: 0s}\n            - name: denied' $'              - match: {prefix: "/"}\n                route: {cluster: dfp, timeout: 0s}\n            - name: denied' || rc=1
   mutate test_net_allow_config $'                resolved_address_filter:\n' $'                x_resolved_address_filter:\n' || rc=1
   mutate test_net_allow_config '                  - {address_prefix: 10.0.0.0, prefix_len: 8}' '' || rc=1
   mutate test_net_allow_config "| tr '[:upper:]' '[:lower:]')\"" ')"' || rc=1
@@ -2921,6 +2924,18 @@ done' tests/published-base-tag.sh || rc=1
   mutate test_net_allow_sequence '"$PROXY_IMAGE" -c /etc/envoy/envoy.yaml --concurrency 2 >/dev/null' '"$PROXY_IMAGE" -c /etc/envoy/envoy.yaml >/dev/null' || rc=1
   mutate test_net_allow_sequence '"$PROXY_IMAGE" -c /etc/envoy/envoy.yaml --concurrency 2 >/dev/null' '"$PROXY_IMAGE" -c /etc/envoy/envoy.yaml --concurrency 200 >/dev/null' || rc=1
   mutate test_net_allow_state_dir '  _proxy_root="$(cd "$_proxy_root" && pwd -P)" || die "Could not resolve the directory for the proxy configuration."' '  true' || rc=1
+  mutate test_net_allow_config '          stream_idle_timeout: 3600s
+' '' || rc=1
+  mutate test_net_allow_config '              - match: {prefix: "/"}
+                route: {cluster: dfp, timeout: 0s}
+            - name: plain' '              - match: {prefix: "/"}
+                route: {cluster: dfp}
+            - name: plain' || rc=1
+  mutate test_net_allow_config '              - match: {prefix: "/"}
+                route: {cluster: dfp, timeout: 0s}
+            - name: denied' '              - match: {prefix: "/"}
+                route: {cluster: dfp}
+            - name: denied' || rc=1
   mutants_finish || rc=1
   return $rc
 }

@@ -795,7 +795,9 @@ if [ "${NET:-}" = allow ]; then
   trap 'exit 143' TERM; trap 'exit 130' INT; trap 'exit 129' HUP
   # The allowlist is the configuration: a `tunnel` host for CONNECT (HTTPS, port 443 only), a `plain` host for ordinary
   # requests (ports 80 and 443 are not mixed: a CONNECT to port 80 is refused), and a catch-all that answers 403. A name
-  # that resolves to a non-public address is refused by resolved_address_filter (503). Generated on the host, readable by
+  # that resolves to a non-public address is refused by resolved_address_filter (503). No route timeout (Envoy's 15 seconds cut a
+  # plain-HTTP download or stream that takes longer, measured: 15 of 25 one-second chunks) and an hour of stream idle time (the
+  # default is 5 minutes) for long streams and quiet tunnels. Generated on the host, readable by
   # the proxy's user, mounted read-only.
   _tun=; _pln=
   for _h in "${_allow[@]}"; do
@@ -831,6 +833,7 @@ static_resources:
           stat_prefix: proxy
           http_protocol_options: {allow_absolute_url: true}
           upgrade_configs: [{upgrade_type: CONNECT}]
+          stream_idle_timeout: 3600s
           access_log:
           - name: envoy.access_loggers.stdout
             typed_config:
@@ -854,14 +857,14 @@ static_resources:
               - match: {connect_matcher: {}}
                 route: {cluster: dfp, upgrade_configs: [{upgrade_type: CONNECT, connect_config: {}}]}
               - match: {prefix: "/"}
-                route: {cluster: dfp}
+                route: {cluster: dfp, timeout: 0s}
             - name: plain
               domains: [$_pln]
               routes:
               - match: {connect_matcher: {}}
                 direct_response: {status: 403}
               - match: {prefix: "/"}
-                route: {cluster: dfp}
+                route: {cluster: dfp, timeout: 0s}
             - name: denied
               domains: ["*"]
               routes:
