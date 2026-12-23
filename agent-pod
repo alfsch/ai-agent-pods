@@ -902,11 +902,13 @@ YAML
     || die "Could not create the pod's network: NET=allow needs a Docker with isolated gateway mode (version 28 or newer)."
   docker network create "$PROXY_EXT" >/dev/null || die "Could not create the proxy's network."
   printf '%s●%s Starting egress proxy (%s hosts allowed)...\n' "$BOLD" "$RESET" "${#_allow[@]}" >&2
-  # Read-only, no capabilities, no new privileges, a small /tmp; its user is the image's (65532).
+  # Read-only, no capabilities, no new privileges, a small /tmp; its user is the image's (65532). Envoy starts one worker per CPU
+  # by default and counts about two threads for each (measured: 29 threads on 12 CPUs, 261 with 128 workers), which would hit the
+  # 256 limit on a host with more than about 120 CPUs; one pod needs two workers (9 threads, whatever the host).
   docker run -d --name "$PROXY_NAME" --label "agent-pod.run=$RUN_ID" --network "$PROXY_EXT" \
     --read-only --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=256 --tmpfs /tmp:mode=1777 \
     -v "$PROXY_DIR/envoy.yaml:/etc/envoy/envoy.yaml:ro" \
-    "$PROXY_IMAGE" >/dev/null \
+    "$PROXY_IMAGE" -c /etc/envoy/envoy.yaml --concurrency 2 >/dev/null \
     || die "Could not start the egress proxy ($PROXY_IMAGE)."
   docker network connect --alias proxy "$PROXY_INT" "$PROXY_NAME" >/dev/null || proxy_failed "Could not attach the egress proxy to the pod's network."
   for _i in $(seq 1 60); do

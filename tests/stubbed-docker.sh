@@ -560,7 +560,7 @@ test_net_allow_sequence() {   # NET=allow: networks, proxy, pod and cleanup in o
         '^network connect --alias proxy agent-pod-int-' '^run --rm .*--name agent-pod-run-' \
         '^rm -f agent-pod-run-' '^ps -aq --filter label=agent-pod.run=' '^rm -f sidecarid' '^network rm agent-pod-int-' '^network rm agent-pod-ext-'
   logged '^run -d --name agent-pod-proxy-.* --network agent-pod-ext-.*--read-only --cap-drop=ALL --security-opt=no-new-privileges'
-  logged '^run -d .*-v .*/envoy.yaml:/etc/envoy/envoy.yaml:ro envoyproxy/envoy:distroless-v[0-9.]+@sha256:[0-9a-f]{64}$'
+  logged '^run -d .*-v .*/envoy.yaml:/etc/envoy/envoy.yaml:ro envoyproxy/envoy:distroless-v[0-9.]+@sha256:[0-9a-f]{64} -c /etc/envoy/envoy.yaml --concurrency 2$'
   logged '^run --rm .*--network=agent-pod-int-'
   logged '^run --rm .*-e HTTP_PROXY=http://proxy:3128 -e HTTPS_PROXY=http://proxy:3128 -e http_proxy=http://proxy:3128 -e https_proxy=http://proxy:3128 -e NO_PROXY=localhost,127.0.0.1,::1 -e no_proxy=localhost,127.0.0.1,::1 -e NODE_USE_ENV_PROXY=1'
   logged '^run --rm .* --init '
@@ -2910,6 +2910,8 @@ done' tests/published-base-tag.sh || rc=1
 ' '' || rc=1
   mutate test_net_allow_state_dir '  refuse_writable_path "XDG_STATE_HOME" "$_proxy_root/envoy.yaml"' '  true' || rc=1
   mutate test_net_allow_state_dir '  refuse_writable_file "XDG_STATE_HOME" "$_proxy_root/envoy.yaml"' '  true' || rc=1
+  mutate test_net_allow_sequence '"$PROXY_IMAGE" -c /etc/envoy/envoy.yaml --concurrency 2 >/dev/null' '"$PROXY_IMAGE" -c /etc/envoy/envoy.yaml >/dev/null' || rc=1
+  mutate test_net_allow_sequence '"$PROXY_IMAGE" -c /etc/envoy/envoy.yaml --concurrency 2 >/dev/null' '"$PROXY_IMAGE" -c /etc/envoy/envoy.yaml --concurrency 200 >/dev/null' || rc=1
   mutants_finish || rc=1
   return $rc
 }
