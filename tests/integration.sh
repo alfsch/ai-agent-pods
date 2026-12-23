@@ -194,8 +194,14 @@ inner_write() { docker run --rm -v "$PWD:$PWD" -w "$PWD" "$IMG" touch inner-root
 step inner-root-writes-the-project-as-the-host-user inner_write
 inner_chown() { docker run --rm -v "$PWD:$PWD" -w "$PWD" "$IMG" sh -c "touch m && chown 5000:5000 m"; }
 step inner-chown-to-another-uid inner_chown
+net_try() { timeout 60 docker network create "$1" >/dev/null && docker network rm "$1" >/dev/null; }
+compose_early() { mkdir -p early && printf "services:\n  s:\n    image: %s\n    command: [\"echo\", \"compose-ok\"]\n" "$IMG" > early/compose.yaml
+  (cd early && timeout 60 docker compose up --abort-on-container-exit 2>&1 | grep -q compose-ok; r=$?; docker compose down >/dev/null 2>&1; exit $r); }
+step probe-1-network-before-build net_try probe1
+step probe-2-compose-before-build compose_early
 inner_build() { printf "FROM %s\nRUN echo built > /built\n" "$IMG" > Dockerfile && docker build -q -t itest-build . >/dev/null && [ "$(docker run --rm itest-build cat /built)" = built ]; }
 step inner-docker-build inner_build
+step probe-3-network-after-build net_try probe3
 compose_up() { printf "services:\n  s:\n    image: %s\n    command: [\"echo\", \"compose-ok\"]\n" "$IMG" > compose.yaml
   local out up dout down; out="$(docker compose up --abort-on-container-exit 2>&1)"; up=$?
   dout="$(docker compose down 2>&1)"; down=$?
