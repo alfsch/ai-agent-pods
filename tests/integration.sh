@@ -253,6 +253,11 @@ p direct-by-name --noproxy "*" https://pypi.org/
 p direct-by-ip --noproxy "*" https://1.1.1.1/
 p private-name-http --noproxy "" http://localhost/
 p private-name-connect --noproxy "" https://localhost/
+# the agents are Node programs: fetch uses the proxy variables only with NODE_USE_ENV_PROXY=1, and how it speaks CONNECT to the proxy is
+# not what curl does (an update of the node image or of Envoy could break this and nothing above would show it)
+nf() { node -e "fetch(process.argv[1], {signal: AbortSignal.timeout(25000)}).then(r => console.log(process.argv[2], r.status)).catch(() => console.log(process.argv[2], \"failed\"))" "$1" "$2"; }
+nf https://pypi.org/simple/ node-allowed
+nf https://example.org/ node-denied
 getent hosts example.org >/dev/null 2>&1 && echo dns-answers || echo dns-silent
 claude --version >/dev/null 2>&1 && echo agent-starts || echo agent-fails
 touch netallow.done; sleep 300' >"$NA_OUT" 2>&1
@@ -278,6 +283,8 @@ check "NET=allow: CONNECT to port 80 is refused by the proxy (CONNECT 403)" na '
 check "NET=allow: without the proxy there is no way out (name and IP)" bash -c "grep -qE '^direct-by-name 000/000 rc=[1-9]' '$NA_OUT' && grep -qE '^direct-by-ip 000/000 rc=[1-9]' '$NA_OUT'"
 check "NET=allow: a listed name that resolves to a non-public address is refused (503)" bash -c "grep -qE '^private-name-http 503/000 ' '$NA_OUT' && grep -qE '^private-name-connect 000/503 ' '$NA_OUT'"
 check "NET=allow: ... and the proxy's log says it was the address (address_denied), not a failed connection" grep -q 'dns_resolution_failure{address_denied}' <<<"$NA_LOG"
+check "NET=allow: Node's fetch works to a listed host through the proxy" na '^node-allowed 200$'
+check "NET=allow: Node's fetch to another host fails"           na '^node-denied failed$'
 check "NET=allow: the pod has no DNS of its own"               na '^dns-silent$'
 check "NET=allow: a server on the host is not reachable around the proxy (bridge address)" test -n "$CANARY_PORT" -a -n "$NA_GW" -a "$NA_CANARY" = 000
 check "NET=allow: ... and the canary does run on the host"     bash -c "[ -n '$CANARY_PORT' ] && [ \"\$(curl -s -m 5 -o /dev/null -w '%{http_code}' 'http://127.0.0.1:$CANARY_PORT/')\" = 200 ]"
