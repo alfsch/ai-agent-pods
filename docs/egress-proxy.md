@@ -6,12 +6,22 @@ base image (`ghcr.io/alfsch/agent-pod-base`) as the client, not through the laun
 
 ## Decision
 
-**Open: squid or Envoy.** Both pass every check below, including refusing a name that resolves to a non-public address;
-squid is the one that was tested first and needs the least configuration, Envoy is the one with an official distroless
-image, no capabilities and a structured log (see the comparison). g3proxy also passes but has no official image;
-HAProxy and linkerd2-proxy do not qualify.
+**Envoy with the allowlist as `virtual_hosts`** (decided by the repository owner after the comparison below),
+pinned by tag and digest:
 
-**Squid** (`ubuntu/squid`, maintained by Canonical), pinned by tag and digest:
+```
+envoyproxy/envoy:distroless-v1.40.2@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded
+```
+
+Why: official distroless image (171 MB, no shell), runs with no capabilities as user 65532, one JSON log line per request,
+and it passed the whole matrix including refusing names that resolve to non-public addresses (`resolved_address_filter`,
+which needs a recent release: keep the pin and test an update). The config that passed is under "Envoy setup"
+below; the launcher generates it from the allowlist (one `tunnel` and one `plain` virtual host, a catch-all `403`), checks
+it with `envoy --mode validate` and mounts it read-only. Its costs are a longer config than squid's, a `503` instead of
+`403` for a refused private name, and that every allowed name appears as `x`, `x:80` and `x:443`.
+
+**Squid** was the first candidate and also passes everything; it stays documented below as the fallback (it needs five
+capabilities added back, a 338 MB image with a shell and a `deny !allowed` rule before `private_dst`, see its DNS note):
 
 ```
 ubuntu/squid:6.6-24.04_edge@sha256:d9c34c5ab74c6dd41cf1070d9b4221aac072e67e983527ca2d41512958f77506
@@ -115,7 +125,7 @@ capabilities, native address filter, structured log). Squid is the choice that n
 
 Not measured for any of them: memory, behaviour under load, and the three agents through the proxy.
 
-### Envoy setup that passed (for comparison with squid's)
+### Envoy setup (`virtual_hosts` variant, the chosen one)
 
 ```
 docker run -d --name agent-pod-proxy-<run> --network agent-pod-ext-<run> \
@@ -154,40 +164,26 @@ static_resources:
           route_config:
             name: all
             virtual_hosts:
-            - name: all
-              domains: ["*"]
+            - name: tunnel
+              domains: ["pypi.org:443", "registry.npmjs.org:443", "github.com:443", "*.pythonhosted.org:443", "*.nip.io:443"]
               routes:
               - match: {connect_matcher: {}}
                 route: {cluster: dfp, upgrade_configs: [{upgrade_type: CONNECT, connect_config: {}}]}
               - match: {prefix: "/"}
                 route: {cluster: dfp}
+            - name: plain
+              domains: ["pypi.org", "registry.npmjs.org", "github.com", "*.pythonhosted.org", "*.nip.io", "pypi.org:80", "registry.npmjs.org:80", "github.com:80", "*.pythonhosted.org:80", "*.nip.io:80"]
+              routes:
+              - match: {prefix: "/"}
+                route: {cluster: dfp}
+            - name: denied
+              domains: ["*"]
+              routes:
+              - match: {prefix: "/"}
+                direct_response: {status: 403}
+              - match: {connect_matcher: {}}
+                direct_response: {status: 403}
           http_filters:
-          - name: envoy.filters.http.rbac
-            typed_config:
-              "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC
-              rules:
-                action: ALLOW
-                policies:
-                  plain_http:
-                    permissions:
-                    - and_rules:
-                        rules:
-                        - not_rule: {header: {name: ":method", string_match: {exact: CONNECT}}}
-                        - header:
-                            name: ":authority"
-                            string_match:
-                              safe_regex: {regex: "^(pypi\\.org|([a-z0-9-]+\\.)*pythonhosted\\.org|registry\\.npmjs\\.org|github\\.com|([a-z0-9-]+\\.)*nip\\.io)(:(80|443))?$"}
-                    principals: [{any: true}]
-                  tunnel:
-                    permissions:
-                    - and_rules:
-                        rules:
-                        - header: {name: ":method", string_match: {exact: CONNECT}}
-                        - header:
-                            name: ":authority"
-                            string_match:
-                              safe_regex: {regex: "^(pypi\\.org|([a-z0-9-]+\\.)*pythonhosted\\.org|registry\\.npmjs\\.org|github\\.com|([a-z0-9-]+\\.)*nip\\.io):443$"}
-                    principals: [{any: true}]
           - name: envoy.filters.http.dynamic_forward_proxy
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_forward_proxy.v3.FilterConfig
@@ -216,9 +212,8 @@ static_resources:
         dns_cache_config: *dns
 ```
 
-The `nip.io` alternative in the two regular expressions is only there for the private-name test and is not part of a real
-list. `envoy --mode validate -c <file>` checks a generated file before it is used. The `:authority` regex has to carry the port
-for `CONNECT` (only `:443`) and may carry `:80` or `:443` for plain HTTP; IP literals never match a name regex.
+The `nip.io` entries are only there for the private-name test and are not part of a real
+list. `envoy --mode validate -c <file>` checks a generated file before it is used. A `CONNECT` authority carries the port, so the `tunnel` host lists `name:443` only; IP literals never match a name and reach the catch-all.
 
 ## Setup used (squid)
 
