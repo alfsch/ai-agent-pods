@@ -76,7 +76,8 @@ it works in 1.40.2, which is the version tested, so keep the pin.
 
 **Allowlist as `virtual_hosts` instead of RBAC** (tested, same image and run options). Three virtual hosts: `tunnel` with
 `name:443` domains (the `connect_matcher` route and a `/` route), `plain` with `name` and `name:80` domains (a `/` route
-only, so a `CONNECT` to port 80 finds no route), and a catch-all `*` with `direct_response: 403`; wildcards are `*.x:443`
+and an explicit `403` for `CONNECT`: without it a `CONNECT` to port 80 finds no route and Envoy answers `404
+route_not_found`, which the denied-log filter for #79 would miss; measured: `403`, `direct_response`), and a catch-all `*` with `direct_response: 403`; wildcards are `*.x:443`
 and `*.x`. The RBAC filter is dropped, the rest (dynamic forward proxy, `resolved_address_filter`) is unchanged. Result: the
 whole client matrix passes with the same status codes, a name resolving to `10.0.2.2` gets `503` for HTTP and `CONNECT`,
 `http://pypi.org:8080` and `CONNECT pypi.org:80` are refused, host names are matched case-insensitively (`PyPI.org` works),
@@ -174,6 +175,8 @@ static_resources:
             - name: plain
               domains: ["pypi.org", "registry.npmjs.org", "github.com", "*.pythonhosted.org", "*.nip.io", "pypi.org:80", "registry.npmjs.org:80", "github.com:80", "*.pythonhosted.org:80", "*.nip.io:80"]
               routes:
+              - match: {connect_matcher: {}}
+                direct_response: {status: 403}
               - match: {prefix: "/"}
                 route: {cluster: dfp}
             - name: denied
