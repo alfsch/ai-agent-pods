@@ -43,7 +43,8 @@ docker info >/dev/null 2>&1 || { echo "the Docker daemon is not running" >&2; ex
 # volumes and its cache goes there (sd), while the pod image and the plain sessions stay on the default daemon.
 # SD_ENV is empty when both are the same daemon.
 SD_ENV=(); SD_NOTE="the default daemon"
-if docker info -f '{{.SecurityOptions}}' 2>/dev/null | grep -q name=rootless; then
+_sdsec="$(docker info -f '{{.SecurityOptions}}' 2>/dev/null || true)"
+if grep -q name=rootless <<<"$_sdsec"; then
   _sdhost=unix:///var/run/docker.sock
   if _sdsec="$(env -u DOCKER_CONTEXT DOCKER_HOST="$_sdhost" docker info -f '{{.SecurityOptions}}' 2>/dev/null)" && ! grep -q name=rootless <<<"$_sdsec"; then
     SD_ENV=(env -u DOCKER_CONTEXT DOCKER_HOST="$_sdhost"); SD_NOTE="the rootful daemon at $_sdhost"
