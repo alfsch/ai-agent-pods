@@ -27,23 +27,24 @@ Why not the others (the comparison with Envoy, HAProxy and linkerd2-proxy is in 
 - **`ubuntu/squid:latest`** is a build from 2025-11-24 (squid 6.13). Do not use it: the tag is old.
 - There is no `_stable` tag for 24.04; `_edge` is the channel Canonical keeps patched.
 
-## Comparison: Envoy, HAProxy, linkerd2-proxy
+## Comparison: Envoy, HAProxy, linkerd2-proxy, g3proxy
 
 The same client matrix, run against each proxy in a hardened container (read-only root, `--cap-drop ALL`,
 `no-new-privileges`) on the same internal network. Squid is the one that passes everything.
 
-| | squid 6.14 (24.04) | Envoy 1.40.2 distroless | HAProxy 3.2.29 alpine | linkerd2-proxy 2.210 |
-|---|---|---|---|---|
-| image, unpacked | 338 MB, has a shell | 171 MB, no shell, user 65532 | 58.6 MB, has a shell | 78.7 MB |
-| runs read-only, non-root | with 5 capabilities added back | with **no** capabilities | with no capabilities | does not start (below) |
-| plain HTTP allow / deny by host | yes | yes | yes | not applicable |
-| HTTPS (`CONNECT`) allow / deny by host | **yes** | **yes** | **no** (below) | not applicable |
-| other port refused (plain HTTP and `CONNECT`) | yes (`Safe_ports`, `SSL_ports`) | yes (in the RBAC regex) | yes | |
-| IP literal refused | yes (`ipliteral` rule) | yes (not in the list) | yes (not in the list) | |
-| **name that resolves to a non-public address refused** | **yes** (`dst` ACL) | **no** (below) | yes (`do-resolve`) | |
-| `Host` header different from the URL | the URL decides, `Host` is kept (not checked further) | the URL decides, `Host` is kept (not checked further) | `400` | |
-| denied-request log | text line, `TCP_DENIED`, from the image's entrypoint | one JSON line per request with `code` and `details: rbac_access_denied_matched_policy[none]`, on stdout | `httplog` line, status `403` | |
-| allowlist as written by the launcher | one name per line (`.example.org` for a domain) | a regular expression inside generated YAML | a regular expression inside the config | |
+| | squid 6.14 (24.04) | Envoy 1.40.2 distroless | HAProxy 3.2.29 alpine | linkerd2-proxy 2.210 | g3proxy 1.12.4 alpine |
+|---|---|---|---|---|---|
+| official image | yes (Canonical) | yes | yes | yes (mesh sidecar) | **no**: built from source (16 min here) |
+| image, unpacked | 338 MB, has a shell | 171 MB, no shell, user 65532 | 58.6 MB, has a shell | 78.7 MB | 59.6 MB, has a shell |
+| runs read-only, non-root | with 5 capabilities added back | with **no** capabilities | with no capabilities | does not start (below) | with no capabilities, user 65532 |
+| plain HTTP allow / deny by host | yes | yes | yes | not applicable | yes |
+| HTTPS (`CONNECT`) allow / deny by host | **yes** | **yes** | **no** (below) | not applicable | **yes** |
+| other port refused | yes (`Safe_ports`, `SSL_ports`) | yes (in the RBAC regex) | yes | | yes, but **also for `CONNECT` to 80** (one port list for all requests; squid and Envoy allow `CONNECT` on 443 only) |
+| IP literal refused | yes (`ipliteral` rule) | yes (not in the list) | yes (not in the list) | | yes (not in the list) |
+| **name that resolves to a non-public address refused** | **yes** (`dst` ACL) | **no** (below) | yes (`do-resolve`) | | **yes** (`egress_network_filter`, loopback and link-local forbidden by default) |
+| `Host` header different from the URL | the URL decides, `Host` is kept (not checked further) | the URL decides, `Host` is kept (not checked further) | `400` | | the URL decides, `Host` is kept (the documentation says so) |
+| denied-request log | text line, `TCP_DENIED`, from the image's entrypoint | one JSON line per request with `code` and `details: rbac_access_denied_matched_policy[none]`, on stdout | `httplog` line, status `403` | | one `key: value` line per request on stdout: `reason: ForbiddenByRule`, `upstream: host:port`, `method`, `uri`, `rsp_status`; `stage: Created` for a host or port refusal, `Connecting` for an address refusal |
+| allowlist as written by the launcher | one name per line (`.example.org` for a domain) | a regular expression inside generated YAML | a regular expression inside the config | | YAML lists: `exact_match` names and `child_match` parent domains (the parent itself is allowed too) |
 
 **Envoy** (`envoyproxy/envoy:distroless-v1.40.2@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded`,
 official, with `contrib` variants). It passed the whole matrix on the first try with a dynamic forward proxy cluster, an
@@ -69,6 +70,24 @@ refuses to run without identity (`LINKERD2_PROXY_IDENTITY_DISABLED is no longer 
 wants the destination and policy services of a Linkerd control plane (Kubernetes). From its design (not tested) it takes
 traffic redirected to it and works from the original destination address, it has no `HTTPS_PROXY` mode, and its egress
 policies are part of the Kubernetes control plane. It is not an option without a cluster.
+
+**g3proxy** (ByteDance, Rust, `g3proxy-v1.12.4`, tag object `53ab0e1e83a1667d45efbdbff3f7e9781107a130`, July 2026). The
+only one besides squid that passed the whole matrix, with its own means for each point: a destination host filter
+(`dst_host_filter_set`: `exact_match` and `child_match`, a rule set needs at least two rules), a destination port filter,
+and an `egress_network_filter` on the resolved address (a name resolving to `10.0.2.2` got `403` for plain HTTP and
+`CONNECT`; the default already forbids loopback and link-local, the private ranges have to be added). Its log is the most
+useful of the five for #79: every request is one line with the reason, the `upstream` and the stage. What stands against it:
+
+- **No official image.** Releases are source only; the packages are on Cloudsmith (the repository name was not found),
+  and the project's `alpine.Dockerfile` compiles it, which took 16 minutes 23 seconds on 12 CPUs. We would build, publish
+  and sign a second image, and rebuild it for every release: `AGENTS.md` today publishes only the base image, and Renovate
+  can follow the git tag but not an image.
+- Its port filter covers every request, so a `CONNECT` to an allowed host's port 80 is accepted (squid and Envoy refuse it).
+- Much smaller user base than squid; a Rust code base of this size is a supply-chain cost to review.
+- Not tested: running it read-only with a shell-less image, memory, load.
+
+If an image can be published and the 16-minute build accepted, g3proxy is the stronger technical fit (small, no
+capabilities, native address filter, structured log). Squid is the choice that needs nothing built by us.
 
 Not measured for any of them: memory, behaviour under load, and the three agents through the proxy.
 
