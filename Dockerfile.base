@@ -4,7 +4,7 @@
 # installed by each user's own build (see Dockerfile).
 # Pinned by digest and kept current by Renovate (see renovate.json), which also updates the tag literals in uninstall.sh
 # and the README; if you bump the tag by hand, update those too.
-FROM node:26-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818
+FROM node:26-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e
 
 # git/curl/less are baseline dev tools; jq and gh are reached for by the agents' built-in workflows
 # (JSON pipelines and the GitHub CLI for PRs/issues/releases). ca-certificates is needed for HTTPS.
