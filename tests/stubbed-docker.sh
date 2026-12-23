@@ -2180,6 +2180,32 @@ test_renovate_digest_updates() {   # a digest-only update has no release timesta
     || fail "no packageRule lets digest updates through without a release timestamp: they would be held for ever"
 }
 
+test_integration_diagnostics() {   # a failed compose step of tests/integration.sh says why; a passing one is quiet; a failed session shows the sidecar log
+  setup_case
+  # the real step() and compose_up() of the session script, run against a docker that fails or passes
+  sed -n '/^step() {/,/^pick() {/p' "$ITEST" | sed '$d' >"$CASE/funcs.sh"
+  sed -n '/^compose_up() {/,/^step inner-docker-compose/p' "$ITEST" | sed '$d' >>"$CASE/funcs.sh"
+  grep -q '^compose_up()' "$CASE/funcs.sh" && grep -q '^step()' "$CASE/funcs.sh" || fail "could not find step() and compose_up() in tests/integration.sh"
+  cat >"$CASE/run.sh" <<'EOS'
+source "$1"
+IMG=alpine
+docker() { if [ "$2" = up ]; then echo "up-marker"; [ "$STUB_UP" != ok ] || echo compose-ok; [ "$STUB_UP" = ok ]; else echo "down-marker"; return "$STUB_DOWN_RC"; fi; }
+step inner-docker-compose compose_up
+EOS
+  mkdir "$CASE/w"
+  RC=0; (cd "$CASE/w" && STUB_UP=fail STUB_DOWN_RC=3 bash "$CASE/run.sh" "$CASE/funcs.sh") >"$CASE/out" 2>"$CASE/err" || RC=$?
+  in_out 'STEP FAIL inner-docker-compose'; in_out 'up-marker'; in_out 'down-marker'; in_out 'compose up exit 1, down exit 3'
+  RC=0; (cd "$CASE/w" && STUB_UP=ok STUB_DOWN_RC=0 bash "$CASE/run.sh" "$CASE/funcs.sh") >"$CASE/out" 2>"$CASE/err" || RC=$?
+  in_out 'STEP ok inner-docker-compose'
+  ! grep -qE 'marker|compose up exit' "$CASE/out" || fail "a passing compose step printed diagnostics"
+  # a failing down alone fails the step too
+  RC=0; (cd "$CASE/w" && STUB_UP=ok STUB_DOWN_RC=4 bash "$CASE/run.sh" "$CASE/funcs.sh") >"$CASE/out" 2>"$CASE/err" || RC=$?
+  in_out 'STEP FAIL inner-docker-compose'; in_out 'compose up exit 0, down exit 4'
+  # the sidecar log reaches the report of a failed session (the session itself needs a daemon: pinned in the text)
+  grep -q 'tail -n 60 "\$SIDECAR_LOG"' "$ITEST" || fail "tests/integration.sh no longer prints the sidecar log when a step of the session fails"
+  grep -q 'logs -f "\$_id" >"\$SIDECAR_LOG"' "$ITEST" || fail "tests/integration.sh no longer follows the log of the sidecar while the session runs"
+}
+
 test_renovate_docker_group() {   # the docker CLI (Dockerfile.base) and the DIND sidecar (launcher) pins are one Renovate group: the integration tests run them together
   command -v jq >/dev/null 2>&1 || fail "this test needs jq"
   jq -e '[.packageRules[] | select((.matchDepNames // []) | index("docker")) | select((.matchDatasources // []) | index("docker")) | select((.groupName // "") | length > 0)] | length == 1' "$RENOVATEJSON" >/dev/null \
@@ -2638,6 +2664,11 @@ done' tests/published-base-tag.sh || rc=1
   mutate test_renovate_digest_updates $'"matchUpdateTypes": [\n        "digest"\n      ],' $'"matchUpdateTypes": [\n        "patch"\n      ],' renovate.json || rc=1
   mutate test_renovate_digest_updates '  "minimumReleaseAgeBehaviour": "timestamp-required",' '  "minimumReleaseAgeBehaviour": "timestamp-optional",' renovate.json || rc=1
   mutate test_renovate_digest_updates '  "minimumReleaseAge": "3 days",' '  "minimumReleaseAge": "0 days",' renovate.json || rc=1
+  mutate test_integration_diagnostics 'printf "%s\n" "$out" "$dout" "compose up exit $up, down exit $down"; return 1; }' 'return 1; }' tests/integration.sh || rc=1
+  mutate test_integration_diagnostics 'compose up exit $up, down exit $down' 'compose failed' tests/integration.sh || rc=1
+  mutate test_integration_diagnostics 'if [ "$up" = 0 ] && [ "$down" = 0 ] && grep -q compose-ok <<<"$out"; then return 0; fi' 'if [ "$up" = 0 ] && grep -q compose-ok <<<"$out"; then return 0; fi' tests/integration.sh || rc=1
+  mutate test_integration_diagnostics 'echo "  sidecar log:"; tail -n 60 "$SIDECAR_LOG" 2>&1 | indent; }' ': ; }' tests/integration.sh || rc=1
+  mutate test_integration_diagnostics 'sd logs -f "$_id" >"$SIDECAR_LOG" 2>&1' 'true' tests/integration.sh || rc=1
   mutate test_renovate_docker_group '"groupName": "docker images"' '"groupName": ""' renovate.json || rc=1
   mutate test_renovate_docker_group $'      "matchDepNames": [\n        "docker"\n      ],\n      "matchDatasources": [\n        "docker"\n      ],\n      "groupName": "docker images"' $'      "matchDepNames": [\n        "dockerx"\n      ],\n      "matchDatasources": [\n        "docker"\n      ],\n      "groupName": "docker images"' renovate.json || rc=1
   mutate test_renovate_docker_group 'dind-rootless@sha256:' 'dind-rootless-sha256:' || rc=1
