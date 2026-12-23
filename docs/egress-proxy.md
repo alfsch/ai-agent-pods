@@ -58,7 +58,7 @@ The same client matrix, run against each proxy in a hardened container (read-onl
 | IP literal refused | yes (`ipliteral` rule) | yes (not in the list) | yes (not in the list) | | yes (not in the list) |
 | **name that resolves to a non-public address refused** | **yes** (`dst` ACL, `403`) | **yes** (`resolved_address_filter`, `503`; the first attempts below missed it) | yes (`do-resolve`) | | **yes** (`egress_network_filter`, loopback and link-local forbidden by default) |
 | `Host` header different from the URL | the URL decides, `Host` is kept (not checked further) | the URL decides, `Host` is kept (not checked further) | `400` | | the URL decides, `Host` is kept (the documentation says so) |
-| denied-request log | text line, `TCP_DENIED`, from the image's entrypoint | one JSON line per request with `code` and `details: rbac_access_denied_matched_policy[none]`, on stdout | `httplog` line, status `403` | | one `key: value` line per request on stdout: `reason: ForbiddenByRule`, `upstream: host:port`, `method`, `uri`, `rsp_status`; `stage: Created` for a host or port refusal, `Connecting` for an address refusal |
+| denied-request log | text line, `TCP_DENIED`, from the image's entrypoint | one JSON line per request with `code` and `details` (`rbac_access_denied_matched_policy[none]` is the RBAC variant only; the chosen `virtual_hosts` variant logs `direct_response` for a refused name), on stdout | `httplog` line, status `403` | | one `key: value` line per request on stdout: `reason: ForbiddenByRule`, `upstream: host:port`, `method`, `uri`, `rsp_status`; `stage: Created` for a host or port refusal, `Connecting` for an address refusal |
 | allowlist as written by the launcher | one name per line (`.example.org` for a domain) | a regular expression inside generated YAML | a regular expression inside the config | | YAML lists: `exact_match` names and `child_match` parent domains (the parent itself is allowed too) |
 
 **Envoy** (`envoyproxy/envoy:distroless-v1.40.2@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded`,
@@ -313,7 +313,14 @@ name `403` and "Tunnel connection failed" as the sign.
 
 ### The denied-request log
 
-Squid's access log has one line per request with the result: `1798029960.024 0 172.18.0.3 TCP_DENIED/403 3394 CONNECT
+**Envoy (chosen).** One JSON line per request on stdout (fields in the config above: `time`, `client`, `method`, `host`,
+`code`, `flags`, `details`, `upstream`). A denied request is a line with `code` `403` (not on the list: `details` is
+`direct_response`, the method and `host` say what was asked, `CONNECT` carries the port) or `503` with
+`details: dns_resolution_failure{address_denied}` (an allowed name that resolves to a non-public address, `upstream` is
+`null`). #79 filters on those two and reads them with `docker logs` before it removes the proxy, or follows them into a host
+file for #81. The `503` of an unreachable upstream has other `details`, so match the text, not the code alone.
+
+**Squid (fallback).** Its access log has one line per request with the result: `1798029960.024 0 172.18.0.3 TCP_DENIED/403 3394 CONNECT
 example.org:443 - HIER_NONE/- text/html` (epoch time, client address, result, method, host and port). A denied request is
 every line with `TCP_DENIED`. That is all #79 needs; the launcher reads it with `docker logs` before it removes the proxy,
 or follows it into a host file for #81.
@@ -353,10 +360,14 @@ other private ranges needs them added.
   it (it then fails closed with `EAI_AGAIN`); with it, an allowed host answers and a denied one gives `fetch failed`. Claude
   Code and Copilot CLI are Node programs and goose is not: **none of the three agents was tested against the proxy**
   (that needs a login), so the integration test of #75 has to start each agent through the proxy.
-- **Deny non-public destinations** (`private_dst` above) as well as IP literals, and keep plain HTTP to ports 80 and 443.
-- **Deny IP literals** in the proxy (done above). Squid also answers a `CONNECT` to an address by looking its name up in
+- **Deny non-public destinations** (Envoy: `resolved_address_filter`; squid: `private_dst`) as well as IP literals, and
+  keep plain HTTP to ports 80 and 443 (Envoy: the `plain` virtual host lists `:80` only, the catch-all refuses the rest).
+- **Deny IP literals** in the proxy (Envoy: a literal matches no name and reaches the catch-all). Squid also answers a `CONNECT` to an address by looking its name up in
   reverse DNS and matching that against `dstdomain`, so without the rule an address whose name is on the list would pass.
-- **Map `*.example.org` to `.example.org`**. Squid's `dstdomain` cannot say "subdomains but not the domain itself" without
+- **Envoy (chosen): keep `*.example.org` as it is.** It matches the subdomains and not `example.org` itself; list the apex
+  as its own entry when it is needed. The launcher writes each name as `x`, `x:80` and `x:443` (wildcards likewise), and
+  the README says that a wildcard does not cover the apex.
+- **Squid only: map `*.example.org` to `.example.org`**. Squid's `dstdomain` cannot say "subdomains but not the domain itself" without
   a regular expression; the domain itself is allowed too. State that in the README.
 - Treat `allowed.txt` and the config as generated by the launcher on the host and mounted read-only: the pod must not be
   able to reach them.
