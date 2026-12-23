@@ -261,6 +261,7 @@ acl CONNECT method CONNECT
 acl ipliteral dstdom_regex ^[0-9.]+$ ^\[.*\]$
 acl private_dst dst 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 ::1 fc00::/7 fe80::/10
 http_access deny ipliteral
+http_access deny !allowed
 http_access deny !Safe_ports
 http_access deny private_dst
 http_access deny CONNECT !SSL_ports
@@ -329,6 +330,16 @@ wildcard over a domain where others can create names (`*.github.io`, a storage s
 loopback, the LAN, a cloud metadata address or the rootless daemon's gateway, and the proxy can reach what the pod cannot.
 Squid's `dst` ACL resolves the name and matches the address, so `private_dst` before the allow rule closes it; `Safe_ports`
 does the same for the ports of plain HTTP (the `CONNECT` port rule never covered them).
+
+**Order matters for DNS (found in review, measured).** A `dst` ACL makes squid resolve the name, and it is evaluated for
+every request that reaches it. With `private_dst` ahead of the allow rule, a request for `<data>.attacker.example` sent a
+DNS query to the resolver (6 queries per name, seen by a listener that was squid's `dns_nameservers`) before the `403`:
+a one-way channel for data out of the pod, through a proxy that refuses the request. `http_access deny !allowed` before
+`private_dst` stops it: the same requests got `403` and the listener saw no query for them, only for the allowed
+`10.0.2.2.nip.io`. The full matrix, the private-name test (`403`) and the port test pass with the new order. An **allowed**
+name still reaches the resolver, so a wildcard over a domain whose names others control (a dynamic DNS service) remains a
+channel; keep such wildcards off the list. Not measured for Envoy and g3proxy: both refuse a name that is not listed before
+they connect, but whether they resolve it first was not checked.
 
 Limits of the test: the resolver of this sandbox filtered most private answers (`127.0.0.1`, `192.168.x.x`, `169.254.x.x`
 came back empty), so only the `10.0.2.2` name could be shown end to end; the rule is a plain address range and does not
