@@ -238,7 +238,7 @@ section "session: NET=allow (egress proxy: only the listed hosts, in a real pod)
 NA_OUT="$WORK/netallow.out"; NA_FAIL0=$FAIL; NA_DONE="$PROJ/netallow.done"
 CANARY_PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("", 0)); print(s.getsockname()[1])' 2>/dev/null)"
 if [ -n "$CANARY_PORT" ]; then (cd "$WORK" && exec python3 -m http.server "$CANARY_PORT" --bind 0.0.0.0 >/dev/null 2>&1) & CANARY_PID=$!; BG_PIDS+=("$CANARY_PID"); fi
-start_launcher NET=allow NET_ALLOW="pypi.org *.pythonhosted.org localhost" -- bash -c '
+start_launcher NET=allow NET_ALLOW="pypi.org *.pypi.org *.pythonhosted.org localhost" -- bash -c '
 p() { local n="$1" c rc; shift; c="$(curl -s -m 25 -o /dev/null -w "%{http_code}/%{http_connect}" "$@" 2>/dev/null)"; rc=$?; echo "$n $c rc=$rc"; }
 echo "proxy-env $HTTPS_PROXY $https_proxy $NODE_USE_ENV_PROXY"
 p https-allowed https://pypi.org/simple/
@@ -246,7 +246,8 @@ p http-allowed http://pypi.org/
 p https-denied https://example.org/
 # wildcard entry (the Copilot CLI list has one): subdomains match, the apex and a name that only ends in the same letters do not
 p wildcard-sub https://files.pythonhosted.org/
-p wildcard-sub-http http://files.pythonhosted.org/
+# plain HTTP needs an origin whose own answer is not a 403 (files.pythonhosted.org says 403 itself), so this one is a redirect that only the origin sends
+p wildcard-sub-http http://test.pypi.org/
 p wildcard-apex https://pythonhosted.org/
 p wildcard-lookalike https://xpythonhosted.org/
 p http-denied http://example.org/
@@ -283,7 +284,7 @@ kill -TERM "$LP" 2>/dev/null; wait "$LP" 2>/dev/null
 na() { grep -qE "$1" "$NA_OUT"; }
 check "NET=allow: the pod gets the proxy variables"            na '^proxy-env http://proxy:3128 http://proxy:3128 1$'
 check "NET=allow: a wildcard entry lets a subdomain through (HTTPS)"  na '^wildcard-sub [0-9]+/200 rc=0$'
-check "NET=allow: a wildcard entry lets a subdomain through (HTTP)"   na '^wildcard-sub-http [0-9]+/000 rc=0$'
+check "NET=allow: a wildcard entry lets a subdomain through (HTTP)"   na '^wildcard-sub-http 301/000 rc=0$'
 check "NET=allow: a wildcard entry does not cover the apex"           na '^wildcard-apex 000/403 rc=56$'
 check "NET=allow: a wildcard entry does not match a name that merely ends alike" na '^wildcard-lookalike 000/403 rc=56$'
 check "NET=allow: HTTPS to a listed host works"                na '^https-allowed 200/200 rc=0$'
