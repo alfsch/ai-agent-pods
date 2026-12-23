@@ -130,7 +130,8 @@ test that fails without it.
   still `exec`s docker). The Envoy configuration is generated from names that `valid_allow_host` has accepted (letters, digits,
   hyphens, dots, `*.` in front): nothing else may reach the YAML. The pod's network is `--internal` **and** isolated gateway mode (`com.docker.network.bridge.gateway_mode_ipv4/ipv6=isolated`): measured, an internal network alone lets the pod reach a server on the host's `0.0.0.0` at the bridge address; without the option the launcher refuses to start rather than run weaker. `NET` other than `none` and `allow` is refused on purpose, since
   a misspelling would leave the network open. `NET=allow` is refused with `PORTS` and with `DOCKER=1` until #83 and #78. The agent
-  hosts (`A_HOSTS`) are not verified with a login. The `CONNECT` rule in the `plain` virtual host, the `resolved_address_filter`
+  hosts (`A_HOSTS`) were tried with a login and a prompt for Claude Code and Copilot CLI (goose has none); Claude Code was refused
+  four optional hosts (updates, plugin marketplace, changelog, telemetry), which the README names. The `CONNECT` rule in the `plain` virtual host, the `resolved_address_filter`
   and the order of the virtual hosts are what the integration tests measure; keep them when changing the configuration.
 - The agent layer of `Dockerfile` runs `<agent> --version` and installs again (three tries) when that fails: npm can
   succeed while the agent's platform-specific optional package did not download, and the CLI then only says "no platform
