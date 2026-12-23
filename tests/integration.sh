@@ -208,8 +208,10 @@ SESSION_OUT="$WORK/session.out"
 # The sidecar is gone when the session ends, so follow its log while it runs; it is shown if a step fails (a daemon that
 # drops a request says so there and nowhere else).
 SIDECAR_LOG="$WORK/sidecar.log"
-( for _ in $(seq 1 180); do _id="$(docker ps -q --filter label=agent-pod.run | head -n1)"
-    [ -z "$_id" ] || { docker logs -f "$_id" >"$SIDECAR_LOG" 2>&1; break; }; sleep 1; done ) &
+_old_sidecars="$(sd ps -q --filter name=agent-pod-dind)"   # on the daemon the launcher uses; not one that was running before
+( for _ in $(seq 1 180); do
+    _id="$(sd ps -q --filter name=agent-pod-dind | grep -vxF -e "$_old_sidecars" | head -n1)"
+    [ -z "$_id" ] || { sd logs -f "$_id" >"$SIDECAR_LOG" 2>&1; break; }; sleep 1; done ) &
 BG_PIDS+=("$!")
 run_launcher DOCKER=1 -- bash -c "$POD_SCRIPT" bash "${INNER_IMAGES[@]}" >"$SESSION_OUT" 2>&1; rc=$?
 if [ "$rc" = 0 ]; then ok "session exits 0"; else fail "session exits 0 (got $rc)"; fi
