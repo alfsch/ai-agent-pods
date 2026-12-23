@@ -80,7 +80,8 @@ its subdomains.
 
 ## What was measured
 
-Client: the base image on the internal network, `HTTP_PROXY` and `HTTPS_PROXY` set to the proxy. The same checks gave
+Client: the base image on the internal network, with `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy` and `https_proxy` all set
+to the proxy (both spellings, see the launcher requirements: `curl` reads only `http_proxy` for plain HTTP). The same checks gave
 the same result with an unhardened container (`ubuntu/squid:latest`, squid 6.13), with the hardened container above, and
 with the pinned image (squid 6.14 on 24.04, hardened).
 
@@ -124,6 +125,10 @@ or follows it into a host file for #81.
 
 ## Things the launcher must do
 
+- **Set both spellings of the proxy variables**: `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy` (and
+  `NO_PROXY` / `no_proxy` for `localhost`, `127.0.0.1`). `curl` ignores an uppercase `HTTP_PROXY` (a deliberate
+  protection for CGI programs), so with only the uppercase form its plain HTTP requests are made directly and fail on the
+  internal network instead of being answered or refused by the proxy. Other clients read one spelling or the other.
 - **Set `NODE_USE_ENV_PROXY=1`** in the pod next to the proxy variables. Node 26's `fetch` ignores `HTTPS_PROXY` without
   it (it then fails closed with `EAI_AGAIN`); with it, an allowed host answers and a denied one gives `fetch failed`. Claude
   Code and Copilot CLI are Node programs and goose is not: **none of the three agents was tested against the proxy**
