@@ -780,6 +780,11 @@ if [ "${NET:-}" = allow ]; then
     _seen="$_seen$_h "; _allow+=("$_h")
   done
   [ "${#_allow[@]}" -gt 0 ] || die "NET=allow needs at least one host: $A_NAME has none of its own, set NET_ALLOW=\"host host ...\"."
+  # A Docker before 28 does not refuse the isolated gateway mode options below, it ignores them, and the pod could then reach the
+  # host's own services at the bridge address around the proxy. So the version is checked, not the success of the network create.
+  _dv="$(docker version -f '{{.Server.Version}}' 2>/dev/null || true)"
+  case "${_dv%%.*}" in ""|*[!0-9]*) die "NET=allow: could not read the Docker server version (got '$_dv')." ;; esac
+  [ "${_dv%%.*}" -ge 28 ] || die "NET=allow needs Docker 28 or newer (the daemon is $_dv): an older one ignores the isolated gateway mode and would leave the host's services reachable from the pod."
   RUN_ID="$$-$(date +%s)-$RANDOM"
   PROXY_NAME="agent-pod-proxy-$RUN_ID"
   PROXY_INT="agent-pod-int-$RUN_ID"
@@ -797,10 +802,19 @@ if [ "${NET:-}" = allow ]; then
     _tun="$_tun${_tun:+, }\"$_h:443\""
     _pln="$_pln${_pln:+, }\"$_h\", \"$_h:80\""
   done
-  mkdir -p "${XDG_STATE_HOME:-$HOME/.local/state}/agent-pod/proxy" && PROXY_DIR="$(mktemp -d "${XDG_STATE_HOME:-$HOME/.local/state}/agent-pod/proxy/run.XXXXXX")" \
-    || die "Could not create a directory for the proxy configuration."
+  # The configuration lives under the state dir on the host. It must not be a place the pod can write (the project folder, the
+  # agent's state dir), or the pod could replace the file or plant a symlink before the proxy reads it. Compared by real path.
+  _proxy_root="${XDG_STATE_HOME:-$HOME/.local/state}/agent-pod/proxy"
+  mkdir -p "$_proxy_root" || die "Could not create a directory for the proxy configuration."
+  _proxy_real="$(cd "$_proxy_root" && pwd -P)/"
+  for _w in "$(pwd -P)" "$(cd "$A_STATE_DIR" 2>/dev/null && pwd -P || echo "$A_STATE_DIR")"; do
+    case "$_proxy_real" in "$_w"/*) die "NET=allow: the state directory ($_proxy_real) is inside $_w, which the pod can write. Set XDG_STATE_HOME to a folder outside it." ;; esac
+  done
+  PROXY_DIR="$(mktemp -d "$_proxy_root/run.XXXXXX")" || die "Could not create a directory for the proxy configuration."
   chmod 755 "$PROXY_DIR"
-  cat >"$PROXY_DIR/envoy.yaml" <<YAML
+  # noclobber: an existing file or symlink of that name is an error, never followed
+  set -C
+  cat >"$PROXY_DIR/envoy.yaml" <<YAML || die "Could not write the proxy configuration."
 static_resources:
   listeners:
   - name: proxy
@@ -879,6 +893,7 @@ static_resources:
         "@type": type.googleapis.com/envoy.extensions.clusters.dynamic_forward_proxy.v3.ClusterConfig
         dns_cache_config: *dns
 YAML
+  set +C
   chmod 644 "$PROXY_DIR/envoy.yaml"
   # --internal alone leaves the bridge's gateway address on the network, and through it the host's own services (measured:
   # a pod on an internal network got an answer from a server on the host's 0.0.0.0 at the gateway address). Isolated gateway

@@ -34,6 +34,8 @@ AGENT="${AGENT-claude}"
 #   STUB_NAME_CONFLICT=1  `docker run -d` fails like a taken container name
 #   STUB_SIDECAR_DEAD=1   sidecar never becomes ready and is reported as exited, with a rootlesskit log
 #   STUB_READY_AFTER=N    sidecar becomes ready after N failed `exec` probes (1000 = never)
+#   STUB_DOCKER_VERSION=x what `docker version -f {{.Server.Version}}` prints (default 29.1.0; may be empty)
+#   STUB_MKTEMP_PLANT=f   the launcher's mktemp makes the directory with a symlink envoy.yaml -> f already in it
 #   STUB_NETCREATE_FAIL=1 `network create --internal` fails (a Docker without isolated gateway mode)
 #   STUB_PROXY_STARTING=1 the egress proxy (NET=allow) never logs that it is ready; STUB_SIDECAR_DEAD=1 also makes it exit at once
 #   STUB_VOLUME_EXISTS=1  `volume inspect` succeeds (cache reuse)
@@ -100,6 +102,7 @@ case "$1" in
       *"imagetools inspect"*) echo '{"digest":"sha256:replaced"}' ;;   # a tag: it points at something else by now
     esac
     exit 0 ;;
+  version) [ "$2" = -f ] && echo "${STUB_DOCKER_VERSION-29.1.0}"; exit 0 ;;
   network)
     [ "$2" = rm ] && sleep "${STUB_NETRM_SLEEP:-0}"
     if [ "$2" = create ] && [ -n "${STUB_NETCREATE_FAIL:-}" ] && [[ "$*" == *--internal* ]]; then echo 'Error response from daemon: invalid option: gateway_mode_ipv4' >&2; exit 1; fi
@@ -209,7 +212,13 @@ cat >"$BIN/cosign" <<'STUB'
 #!/usr/bin/env bash
 echo "cosign $*" >> "$STUB_LOG"
 STUB
-chmod +x "$BIN/id" "$BIN/uname" "$BIN/curl" "$BIN/cosign"
+cat >"$BIN/mktemp" <<'STUB'
+#!/usr/bin/env bash
+d="$(command -p mktemp "$@")" || exit
+[ -z "${STUB_MKTEMP_PLANT:-}" ] || [ ! -d "$d" ] || ln -s "$STUB_MKTEMP_PLANT" "$d/envoy.yaml"
+echo "$d"
+STUB
+chmod +x "$BIN/id" "$BIN/uname" "$BIN/curl" "$BIN/cosign" "$BIN/mktemp"
 # macOS has no sha256sum, which the publish workflow (it runs on Linux) calls in the steps test_publish_signs_created_digest
 # runs: a stand-in with the same output (hash, two spaces, name) where it is missing.
 command -v sha256sum >/dev/null 2>&1 || { printf '%s\n' '#!/usr/bin/env bash' 'exec shasum -a 256 "$@"' > "$BIN/sha256sum"; chmod +x "$BIN/sha256sum"; }
@@ -629,6 +638,31 @@ test_net_allow_double_term() {   # a second SIGTERM during the cleanup must not 
   grep -q '^network rm' "$STUB_LOG" || fail "cleanup never started"
   sleep 0.5; kill -TERM "$LPID" 2>/dev/null; finish_bg
   logged '^network rm agent-pod-ext-'
+}
+test_net_allow_docker_version() {   # an older daemon ignores the isolated gateway mode instead of refusing it: its version is checked, and nothing is created
+  local v; for v in 26.1.4 27.5.1 7 "" abc 28; do
+    setup_case; launch NET=allow STUB_DOCKER_VERSION="$v" -- true
+    case "$v" in
+      28) rc_is 0 ;;
+      ""|abc) rc_is 1; in_out 'could not read the Docker server version'; not_in_out 'Docker 28 or newer'; not_logged '^(run|network|rm|ps)' ;;
+      *) rc_is 1; in_out 'needs Docker 28 or newer'; not_in_out 'could not read'; not_logged '^(run|network|rm|ps)' ;;
+    esac
+  done
+  setup_case; launch NET=allow STUB_DOCKER_VERSION=29.10.1 -- true; rc_is 0
+}
+test_net_allow_state_dir() {   # the proxy's configuration is not kept where the pod can write: not in the project, not in the agent's state dir, also through a symlink
+  setup_case; mkdir -p "$PROJ/st"; ln -s "$PROJ/st" "$CASE/link"; mkdir -p "$H/.claude-pod/st"
+  local x; for x in "$PROJ/st" "$CASE/link" "$H/.claude-pod/st" "$PROJ"; do
+    launch NET=allow XDG_STATE_HOME="$x" -- true
+    rc_is 1; in_out 'which the pod can write'; not_logged '^(run |network create)'
+  done
+  launch NET=allow XDG_STATE_HOME="$CASE/outside" -- true; rc_is 0
+}
+test_net_allow_planted_symlink() {   # a symlink planted where the configuration is written is an error, and what it points at stays as it was
+  setup_case; echo precious > "$CASE/target"
+  launch NET=allow STUB_MKTEMP_PLANT="$CASE/target" -- true
+  rc_is 1; in_out 'Could not write the proxy configuration'; [ "$(cat "$CASE/target")" = precious ] || fail "the symlink was followed"
+  not_logged '^run '
 }
 test_net_allow_netcreate_fails() {   # a Docker without isolated gateway mode: the session does not start, nothing is left, and the message says why
   setup_case; launch NET=allow STUB_NETCREATE_FAIL=1 -- true
@@ -2867,6 +2901,16 @@ done' tests/published-base-tag.sh || rc=1
   mutate test_net_allow_sequence 'docker network create --internal -o com.docker.network.bridge.gateway_mode_ipv4=isolated -o com.docker.network.bridge.gateway_mode_ipv6=isolated "$PROXY_INT"' 'docker network create --internal -o com.docker.network.bridge.gateway_mode_ipv6=isolated "$PROXY_INT"' || rc=1
   mutate test_net_allow_sequence 'docker network create --internal -o com.docker.network.bridge.gateway_mode_ipv4=isolated -o com.docker.network.bridge.gateway_mode_ipv6=isolated "$PROXY_INT"' 'docker network create --internal -o com.docker.network.bridge.gateway_mode_ipv4=isolated "$PROXY_INT"' || rc=1
   mutate test_net_allow_netcreate_fails '    || die "Could not create the pod'"'"'s network: NET=allow needs' '    || true # "Could not create the pod'"'"'s network: NET=allow needs' || rc=1
+  mutate test_net_allow_docker_version '  [ "${_dv%%.*}" -ge 28 ] || die' '  true || die' || rc=1
+  mutate test_net_allow_docker_version '  [ "${_dv%%.*}" -ge 28 ] || die' '  [ "${_dv%%.*}" -ge 27 ] || die' || rc=1
+  mutate test_net_allow_docker_version '  case "${_dv%%.*}" in ""|*[!0-9]*) die' '  case "${_dv%%.*}" in *[!0-9]*) die' || rc=1
+  mutate test_net_allow_docker_version '  case "${_dv%%.*}" in ""|*[!0-9]*) die' '  case "${_dv%%.*}" in "") die' || rc=1
+  mutate test_net_allow_state_dir '    case "$_proxy_real" in "$_w"/*) die' '    case "$_proxy_real" in "$_w"/nothing/*) die' || rc=1
+  mutate test_net_allow_state_dir '  _proxy_real="$(cd "$_proxy_root" && pwd -P)/"' '  _proxy_real="$_proxy_root/"' || rc=1
+  mutate test_net_allow_state_dir 'for _w in "$(pwd -P)" "$(cd "$A_STATE_DIR" 2>/dev/null && pwd -P || echo "$A_STATE_DIR")"; do' 'for _w in "$(cd "$A_STATE_DIR" 2>/dev/null && pwd -P || echo "$A_STATE_DIR")"; do' || rc=1
+  mutate test_net_allow_state_dir 'for _w in "$(pwd -P)" "$(cd "$A_STATE_DIR" 2>/dev/null && pwd -P || echo "$A_STATE_DIR")"; do' 'for _w in "$(pwd -P)"; do' || rc=1
+  mutate test_net_allow_planted_symlink '  set -C
+' '' || rc=1
   mutants_finish || rc=1
   return $rc
 }
