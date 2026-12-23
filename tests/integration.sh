@@ -233,10 +233,13 @@ run_launcher DOCKER=1 -- sh -c 'exit 7' >"$WORK/exit.out" 2>&1; rc=$?
 if [ "$rc" = 7 ]; then ok "pod exit 7 -> launcher exit 7"; else fail "pod exit 7 -> launcher exit 7 (got $rc)"; tail -n 20 "$WORK/exit.out" | indent; fi
 
 section "session: NET=allow (egress proxy: only the listed hosts, in a real pod)"
-# localhost is an allowed name that resolves to a non-public address: the proxy must refuse it, which needs no outside host.
-NA_OUT="$WORK/netallow.out"; NA_FAIL0=$FAIL
-run_launcher NET=allow NET_ALLOW="pypi.org localhost" -- bash -c '
-p() { local n="$1" c rc; shift; c="$(curl -s -m 25 -o /dev/null -w "%{http_code}" "$@" 2>/dev/null)"; rc=$?; echo "$n $c rc=$rc"; }
+# localhost is a listed name that resolves to a non-public address: the proxy must refuse it (checked in its log, which says why),
+# which needs no outside host. The canary is a server on the host's own 0.0.0.0: the pod must not reach it around the proxy.
+NA_OUT="$WORK/netallow.out"; NA_FAIL0=$FAIL; NA_DONE="$PROJ/netallow.done"
+CANARY_PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("", 0)); print(s.getsockname()[1])' 2>/dev/null)"
+if [ -n "$CANARY_PORT" ]; then (cd "$WORK" && exec python3 -m http.server "$CANARY_PORT" --bind 0.0.0.0 >/dev/null 2>&1) & CANARY_PID=$!; BG_PIDS+=("$CANARY_PID"); fi
+start_launcher NET=allow NET_ALLOW="pypi.org localhost" -- bash -c '
+p() { local n="$1" c rc; shift; c="$(curl -s -m 25 -o /dev/null -w "%{http_code}/%{http_connect}" "$@" 2>/dev/null)"; rc=$?; echo "$n $c rc=$rc"; }
 echo "proxy-env $HTTPS_PROXY $https_proxy $NODE_USE_ENV_PROXY"
 p https-allowed https://pypi.org/simple/
 p http-allowed http://pypi.org/
@@ -252,21 +255,35 @@ p private-name-http --noproxy "" http://localhost/
 p private-name-connect --noproxy "" https://localhost/
 getent hosts example.org >/dev/null 2>&1 && echo dns-answers || echo dns-silent
 claude --version >/dev/null 2>&1 && echo agent-starts || echo agent-fails
-' >"$NA_OUT" 2>&1
+touch netallow.done; sleep 300' >"$NA_OUT" 2>&1
+for _ in $(seq 1 240); do [ -e "$NA_DONE" ] && break; sleep 0.5; done
+NA_PROXY="$(docker ps -q --filter name=agent-pod-proxy- | head -n1)"; NA_POD="$(docker ps -q --filter name=agent-pod-run- | head -n1)"
+# the proxy writes its access log in batches: wait for the line that tells why localhost was refused
+for _ in $(seq 1 30); do NA_LOG="$(docker logs "$NA_PROXY" 2>&1 || true)"; grep -q 'dns_resolution_failure{address_denied}' <<<"$NA_LOG" && break; sleep 1; done
+# The first address of the pod's network: where the gateway would be (the bridge has none in isolated mode).
+NA_NET="$(docker network ls -q --filter name=agent-pod-int- | head -n1)"
+NA_SUBNET="$(docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "$NA_NET" 2>/dev/null)"
+NA_GW="$(python3 -c 'import ipaddress, sys; print(ipaddress.ip_network(sys.argv[1]).network_address + 1)' "$NA_SUBNET" 2>/dev/null)"
+NA_CANARY="$(docker exec "$NA_POD" curl -s -m 5 --noproxy '*' -o /dev/null -w '%{http_code}' "http://$NA_GW:$CANARY_PORT/" 2>/dev/null)"
+kill -TERM "$LP" 2>/dev/null; wait "$LP" 2>/dev/null
 na() { grep -qE "$1" "$NA_OUT"; }
 check "NET=allow: the pod gets the proxy variables"            na '^proxy-env http://proxy:3128 http://proxy:3128 1$'
-check "NET=allow: HTTPS to a listed host works"                na '^https-allowed 200 rc=0$'
-check "NET=allow: plain HTTP to a listed host works"           na '^http-allowed (200|301) rc=0$'
-check "NET=allow: HTTPS to another host is refused"            na '^https-denied 000 rc=(56|35|7)$'
-check "NET=allow: plain HTTP to another host gets 403"         na '^http-denied 403 rc=0$'
-check "NET=allow: an IP address is refused (HTTPS and HTTP)"   bash -c "grep -qE '^https-ip-literal 000 ' '$NA_OUT' && grep -qE '^http-ip-literal 403 ' '$NA_OUT'"
-check "NET=allow: a listed host on another port is refused"    na '^https-other-port 000 '
-check "NET=allow: CONNECT to port 80 is refused"               na '^connect-port-80 000 '
-check "NET=allow: without the proxy there is no way out (name and IP)" bash -c "grep -qE '^direct-by-name 000 rc=[1-9]' '$NA_OUT' && grep -qE '^direct-by-ip 000 rc=[1-9]' '$NA_OUT'"
-check "NET=allow: a listed name that resolves to a non-public address is refused" bash -c "grep -qE '^private-name-http 503 ' '$NA_OUT' && grep -qE '^private-name-connect 000 ' '$NA_OUT'"
+check "NET=allow: HTTPS to a listed host works"                na '^https-allowed 200/200 rc=0$'
+check "NET=allow: plain HTTP to a listed host works"           na '^http-allowed (200|301)/000 rc=0$'
+check "NET=allow: HTTPS to another host is refused by the proxy (CONNECT 403)" na '^https-denied 000/403 rc=56$'
+check "NET=allow: plain HTTP to another host gets 403"         na '^http-denied 403/000 rc=0$'
+check "NET=allow: an IP address is refused (HTTPS and HTTP)"   bash -c "grep -qE '^https-ip-literal 000/403 ' '$NA_OUT' && grep -qE '^http-ip-literal 403/000 ' '$NA_OUT'"
+check "NET=allow: a listed host on another port is refused by the proxy (CONNECT 403)" na '^https-other-port 000/403 '
+check "NET=allow: CONNECT to port 80 is refused by the proxy (CONNECT 403)" na '^connect-port-80 000/403 '
+check "NET=allow: without the proxy there is no way out (name and IP)" bash -c "grep -qE '^direct-by-name 000/000 rc=[1-9]' '$NA_OUT' && grep -qE '^direct-by-ip 000/000 rc=[1-9]' '$NA_OUT'"
+check "NET=allow: a listed name that resolves to a non-public address is refused (503)" bash -c "grep -qE '^private-name-http 503/000 ' '$NA_OUT' && grep -qE '^private-name-connect 000/503 ' '$NA_OUT'"
+check "NET=allow: ... and the proxy's log says it was the address (address_denied), not a failed connection" grep -q 'dns_resolution_failure{address_denied}' <<<"$NA_LOG"
 check "NET=allow: the pod has no DNS of its own"               na '^dns-silent$'
+check "NET=allow: a server on the host is not reachable around the proxy (bridge address)" test -n "$CANARY_PORT" -a -n "$NA_GW" -a "$NA_CANARY" = 000
+check "NET=allow: ... and the canary does run on the host"     bash -c "[ -n '$CANARY_PORT' ] && [ \"\$(curl -s -m 5 -o /dev/null -w '%{http_code}' 'http://127.0.0.1:$CANARY_PORT/')\" = 200 ]"
 check "NET=allow: the agent starts"                            na '^agent-starts$'
-[ "$FAIL" = "$NA_FAIL0" ] || { echo "  NET=allow session output:"; indent <"$NA_OUT"; }
+[ -z "${CANARY_PID:-}" ] || { kill "$CANARY_PID" 2>/dev/null; wait "$CANARY_PID" 2>/dev/null; }
+[ "$FAIL" = "$NA_FAIL0" ] || { echo "  NET=allow session output:"; indent <"$NA_OUT"; echo "  proxy log:"; printf '%s\n' "$NA_LOG" | tail -n 30 | indent; echo "  canary: port '$CANARY_PORT' gateway '$NA_GW' answer '$NA_CANARY'"; }
 
 section "cache (DOCKER_CACHE=1)"
 CACHE_IMG=

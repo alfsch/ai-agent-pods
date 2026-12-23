@@ -34,6 +34,7 @@ AGENT="${AGENT-claude}"
 #   STUB_NAME_CONFLICT=1  `docker run -d` fails like a taken container name
 #   STUB_SIDECAR_DEAD=1   sidecar never becomes ready and is reported as exited, with a rootlesskit log
 #   STUB_READY_AFTER=N    sidecar becomes ready after N failed `exec` probes (1000 = never)
+#   STUB_NETCREATE_FAIL=1 `network create --internal` fails (a Docker without isolated gateway mode)
 #   STUB_PROXY_STARTING=1 the egress proxy (NET=allow) never logs that it is ready; STUB_SIDECAR_DEAD=1 also makes it exit at once
 #   STUB_VOLUME_EXISTS=1  `volume inspect` succeeds (cache reuse)
 #   STUB_RM_INUSE / STUB_RM_MISSING   space-separated volume names for which `volume rm` fails
@@ -99,7 +100,10 @@ case "$1" in
       *"imagetools inspect"*) echo '{"digest":"sha256:replaced"}' ;;   # a tag: it points at something else by now
     esac
     exit 0 ;;
-  network) [ "$2" = rm ] && sleep "${STUB_NETRM_SLEEP:-0}"; exit 0 ;;
+  network)
+    [ "$2" = rm ] && sleep "${STUB_NETRM_SLEEP:-0}"
+    if [ "$2" = create ] && [ -n "${STUB_NETCREATE_FAIL:-}" ] && [[ "$*" == *--internal* ]]; then echo 'Error response from daemon: invalid option: gateway_mode_ipv4' >&2; exit 1; fi
+    exit 0 ;;
   volume)
     case "$2" in
       ls) [ -z "${STUB_VOLUMES:-}" ] || echo "$STUB_VOLUMES"; exit 0 ;;   # the volumes the daemon lists (one name)
@@ -132,6 +136,7 @@ case "$1" in
       for a in "$@"; do case "$a" in *:/etc/envoy/envoy.yaml:ro) cp "${a%:/etc/envoy/envoy.yaml:ro}" "$STUB_DIR/envoy.yaml" ;; esac; done
       : > "$STUB_DIR/sidecar"; echo sidecarid; exit 0
     fi
+    echo $$ > "$STUB_DIR/pod-run-pid"   # with exec this is the launcher's own pid
     [ -z "${STUB_POD_STDIN:-}" ] || cat > "$STUB_DIR/pod-stdin"   # what the pod receives on stdin
     if [ -n "${STUB_POD_SLEEP:-}${STUB_POD_DRAIN:-}" ]; then
       : > "$STUB_DIR/pod-created"; sleep "${STUB_POD_CREATE_DELAY:-0}"
@@ -542,7 +547,7 @@ test_int_hup_running() {   # INT/HUP while the pod runs: pod stopped first, then
 test_net_allow_sequence() {   # NET=allow: networks, proxy, pod and cleanup in order; the pod only sees the internal network; one run id
   setup_case; launch NET=allow NET_ALLOW="example.org *.example.com" STUB_POD_EXIT=7 -- true
   rc_is 7
-  order '^network create --internal agent-pod-int-' '^network create agent-pod-ext-' '^run -d --name agent-pod-proxy-' \
+  order '^network create --internal -o com.docker.network.bridge.gateway_mode_ipv4=isolated -o com.docker.network.bridge.gateway_mode_ipv6=isolated agent-pod-int-' '^network create agent-pod-ext-' '^run -d --name agent-pod-proxy-' \
         '^network connect --alias proxy agent-pod-int-' '^run --rm .*--name agent-pod-run-' \
         '^rm -f agent-pod-run-' '^ps -aq --filter label=agent-pod.run=' '^rm -f sidecarid' '^network rm agent-pod-int-' '^network rm agent-pod-ext-'
   logged '^run -d --name agent-pod-proxy-.* --network agent-pod-ext-.*--read-only --cap-drop=ALL --security-opt=no-new-privileges'
@@ -552,7 +557,7 @@ test_net_allow_sequence() {   # NET=allow: networks, proxy, pod and cleanup in o
   logged '^run --rm .* --init '
   not_logged '^run --rm .*--network=(agent-pod-ext|bridge|host)'
   local int ext rmint rmext
-  int="$(sed -n 's/^network create --internal //p' "$STUB_LOG")"; ext="$(sed -n 's/^network create agent-pod-ext/agent-pod-ext/p' "$STUB_LOG")"
+  int="$(sed -n 's/^network create --internal .* \(agent-pod-int-.*\)$/\1/p' "$STUB_LOG")"; ext="$(sed -n 's/^network create agent-pod-ext/agent-pod-ext/p' "$STUB_LOG")"
   rmint="$(sed -n 's/^network rm \(agent-pod-int-.*\)$/\1/p' "$STUB_LOG")"; rmext="$(sed -n 's/^network rm \(agent-pod-ext-.*\)$/\1/p' "$STUB_LOG")"
   [ -n "$int" ] && [ "$int" = "$rmint" ] && [ -n "$ext" ] && [ "$ext" = "$rmext" ] || fail "cleanup removed '$rmint' and '$rmext', run created '$int' and '$ext'"
   [ "$(sed -n 's/.*label=agent-pod.run=//p' "$STUB_LOG" | head -n1)" = "${int#agent-pod-int-}" ] || fail "run id differs between resources"
@@ -603,10 +608,12 @@ test_net_allow_proxy_dead() {   # a proxy that exits at start: reported with its
   rc_is 1; in_out 'proxy exited during startup'; not_logged '^run --rm'
   order '^rm -f sidecarid' '^network rm agent-pod-int-' '^network rm agent-pod-ext-'
 }
-test_net_allow_term_startup() {   # SIGTERM while the proxy starts: 143 and everything removed
-  setup_case; launch_bg NET=allow STUB_PROXY_STARTING=1 -- true
-  wait_for "$STUB_DIR/sidecar"; sleep 1.5; kill -TERM "$LPID"; finish_bg
-  rc_is 143; not_logged '^run --rm'; order '^rm -f sidecarid' '^network rm agent-pod-int-' '^network rm agent-pod-ext-'
+test_net_allow_term_startup() {   # TERM, INT and HUP while the proxy starts: 143, 130 and 129, and everything removed
+  local sig code; for sig in TERM:143 INT:130 HUP:129; do code=${sig#*:}; sig=${sig%:*}
+    setup_case; launch_bg NET=allow STUB_PROXY_STARTING=1 -- true
+    wait_for "$STUB_DIR/sidecar"; sleep 1.5; kill -"$sig" "$LPID"; finish_bg
+    rc_is "$code"; not_logged '^run --rm'; order '^rm -f sidecarid' '^network rm agent-pod-int-' '^network rm agent-pod-ext-'
+  done
 }
 test_net_allow_term_running() {   # SIGTERM, INT and HUP while the pod runs: the pod is stopped first, then the proxy and the networks go
   local sig; for sig in TERM INT HUP; do
@@ -616,13 +623,20 @@ test_net_allow_term_running() {   # SIGTERM, INT and HUP while the pod runs: the
   done
 }
 test_net_allow_double_term() {   # a second SIGTERM during the cleanup must not cut it short
-  setup_case; launch_bg NET=allow STUB_POD_SLEEP=60 STUB_NETRM_SLEEP=2 -- sleep 60
-  wait_for "$STUB_DIR/pod-running"; kill -TERM "$LPID"
+  setup_case; launch_bg NET=allow STUB_PROXY_STARTING=1 STUB_NETRM_SLEEP=3 -- true
+  wait_for "$STUB_DIR/sidecar"; sleep 1; kill -TERM "$LPID"
   local _; for _ in $(seq 1 100); do grep -q '^network rm' "$STUB_LOG" && break; sleep 0.1; done
+  grep -q '^network rm' "$STUB_LOG" || fail "cleanup never started"
   sleep 0.5; kill -TERM "$LPID" 2>/dev/null; finish_bg
   logged '^network rm agent-pod-ext-'
 }
+test_net_allow_netcreate_fails() {   # a Docker without isolated gateway mode: the session does not start, nothing is left, and the message says why
+  setup_case; launch NET=allow STUB_NETCREATE_FAIL=1 -- true
+  rc_is 1; in_out 'isolated gateway mode'; not_logged '^run '; order '^network rm agent-pod-int-' '^network rm agent-pod-ext-'
+}
 test_net_default_open() {   # without NET the network is the default one: no proxy, no variables, and still exec
+  setup_case; launch_bg -- true; finish_bg; rc_is 0
+  [ "$(cat "$STUB_DIR/pod-run-pid")" = "$LPID" ] || fail "docker ran as a child of the launcher: without NET=allow and DOCKER=1 it must be exec'd (pid $(cat "$STUB_DIR/pod-run-pid"), launcher $LPID)"
   setup_case; launch -- true; rc_is 0
   not_logged 'agent-pod-(proxy|int|ext)-'; not_logged 'HTTP_PROXY|NODE_USE_ENV_PROXY'
   setup_case; launch NET=none -- true; rc_is 0
@@ -2304,7 +2318,7 @@ EOS
 test_pod_environment_net_allow() {   # the agent is told how to recognise a NET=allow session and not to work around it
   local b; b="$(sed -n '/If `HTTP_PROXY` is set/,/^- /p' "$PODENV")"
   [ -n "$b" ] || fail "$PODENV has no bullet for NET=allow"
-  for need in 'NET=allow' 'http://proxy:3128' 'NODE_USE_ENV_PROXY=1' 'no route out' 'NET_ALLOW' '`403`' '`503`' 'Do not try to get around it'; do
+  for need in 'NET=allow' 'http://proxy:3128' 'NODE_USE_ENV_PROXY=1' 'no route out' 'NET_ALLOW' 'listed but resolves to a' '`403`' '`503`' 'Do not try to get around it'; do
     [[ "$b" == *"$need"* ]] || fail "the NET=allow bullet of $PODENV does not say: $need"
   done
 }
@@ -2785,8 +2799,7 @@ done' tests/published-base-tag.sh || rc=1
   mutate test_renovate_docker_group '"groupName": "docker images"' '"groupName": ""' renovate.json || rc=1
   mutate test_renovate_docker_group $'      "matchDepNames": [\n        "docker"\n      ],\n      "matchDatasources": [\n        "docker"\n      ],\n      "groupName": "docker images"' $'      "matchDepNames": [\n        "dockerx"\n      ],\n      "matchDatasources": [\n        "docker"\n      ],\n      "groupName": "docker images"' renovate.json || rc=1
   mutate test_renovate_docker_group 'dind-rootless@sha256:' 'dind-rootless-sha256:' || rc=1
-  mutants_finish || rc=1
-  mutate test_net_allow_sequence 'docker network create --internal "$PROXY_INT"' 'docker network create "$PROXY_INT"' || rc=1
+  mutate test_net_allow_sequence 'docker network create --internal -o com.docker.network.bridge.gateway_mode_ipv4' 'docker network create -o com.docker.network.bridge.gateway_mode_ipv4' || rc=1
   mutate test_net_allow_sequence '--read-only --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=256' '--cap-drop=ALL --security-opt=no-new-privileges --pids-limit=256' || rc=1
   mutate test_net_allow_sequence '--read-only --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=256' '--read-only --security-opt=no-new-privileges --pids-limit=256' || rc=1
   mutate test_net_allow_sequence '--read-only --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=256' '--read-only --cap-drop=ALL --pids-limit=256' || rc=1
@@ -2826,7 +2839,9 @@ done' tests/published-base-tag.sh || rc=1
   mutate test_net_allow_validation '""|*[!A-Za-z0-9.-]*|.*|*.|*..*|-*|*-|*.-*|*-.*)' '""|*[!A-Za-z0-9.-]*|.*|*.|*..*|-*|*.-*|*-.*)' || rc=1
   mutate test_net_allow_proxy_dead '    [ "$(docker inspect -f '"'"'{{.State.Running}}'"'"' "$PROXY_NAME" 2>/dev/null)" = true ] || proxy_failed "The egress proxy exited during startup."' '    true' || rc=1
   mutate test_net_allow_term_startup '    case "$_plog" in *"starting main dispatch loop"*) break ;; esac' '    break' || rc=1
-  mutate test_net_allow_term_startup "  trap 'exit 143' TERM; trap 'exit 130' INT; trap 'exit 129' HUP"$'\n  # The allowlist' $'  # The allowlist' || rc=1
+  mutate test_net_allow_term_startup "  trap cleanup_proxy EXIT"$'\n'"  trap 'exit 143' TERM; trap 'exit 130' INT; trap 'exit 129' HUP" "  trap cleanup_proxy EXIT"$'\n'"  trap 'exit 143' TERM; trap 'exit 1' INT; trap 'exit 129' HUP" || rc=1
+  mutate test_net_allow_term_startup "  trap cleanup_proxy EXIT"$'\n'"  trap 'exit 143' TERM; trap 'exit 130' INT; trap 'exit 129' HUP" "  trap cleanup_proxy EXIT"$'\n'"  trap 'exit 143' TERM; trap 'exit 130' INT; trap 'exit 1' HUP" || rc=1
+  mutate test_net_allow_term_startup "  trap cleanup_proxy EXIT"$'\n'"  trap 'exit 143' TERM; trap 'exit 130' INT; trap 'exit 129' HUP" "  trap cleanup_proxy EXIT"$'\n'"  trap 'exit 1' TERM; trap 'exit 130' INT; trap 'exit 129' HUP" || rc=1
   mutate test_net_allow_term_running 'trap stop_pod TERM INT HUP' 'trap "" TERM INT HUP' || rc=1
   mutate test_net_allow_double_term $'  # A second Ctrl-C/SIGTERM must not leave the proxy or its networks behind.\n  trap \'\' INT TERM HUP\n' $'  # A second Ctrl-C/SIGTERM must not leave the proxy or its networks behind.\n' || rc=1
   mutate test_net_default_open 'if [ -z "${LONG_RUN:-}" ]; then' 'if false; then' || rc=1
@@ -2845,10 +2860,14 @@ done' tests/published-base-tag.sh || rc=1
         "docker"
       ],
       "pinDigests": false' renovate.json || rc=1
-  mutate test_renovate_envoy_pin 'PROXY_IMAGE="envoyproxy/envoy:distroless-v1.40.2@sha256:' 'PROXY_IMAGE="envoyproxy/envoy:distroless-v1.40.2:' || rc=1
+  mutate test_renovate_envoy_pin 'PROXY_IMAGE="envoyproxy/envoy:distroless-v' 'PROXY_IMAGE="envoyproxy/envoy:latest-v' || rc=1
   mutate test_net_allow_valid_hosts 'local LC_ALL=C h="${1#\*.}"' 'local LC_ALL=C h="$1"' || rc=1
   mutate test_net_allow_validation '  case "$h" in *[!0-9.]*) ;; *) return 1 ;; esac' '  true' || rc=1
   mutate test_net_allow_valid_hosts '  case "$h" in *[!0-9.]*) ;; *) return 1 ;; esac' '  case "$h" in *) return 1 ;; esac' || rc=1
+  mutate test_net_allow_sequence 'docker network create --internal -o com.docker.network.bridge.gateway_mode_ipv4=isolated -o com.docker.network.bridge.gateway_mode_ipv6=isolated "$PROXY_INT"' 'docker network create --internal -o com.docker.network.bridge.gateway_mode_ipv6=isolated "$PROXY_INT"' || rc=1
+  mutate test_net_allow_sequence 'docker network create --internal -o com.docker.network.bridge.gateway_mode_ipv4=isolated -o com.docker.network.bridge.gateway_mode_ipv6=isolated "$PROXY_INT"' 'docker network create --internal -o com.docker.network.bridge.gateway_mode_ipv4=isolated "$PROXY_INT"' || rc=1
+  mutate test_net_allow_netcreate_fails '    || die "Could not create the pod'"'"'s network: NET=allow needs' '    || true # "Could not create the pod'"'"'s network: NET=allow needs' || rc=1
+  mutants_finish || rc=1
   return $rc
 }
 

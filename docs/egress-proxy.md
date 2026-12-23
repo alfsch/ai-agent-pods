@@ -380,6 +380,11 @@ other private ranges needs them added.
 
 ## Residual risks (also for the README)
 
+- **`--internal` alone is not enough (found in review of #75, measured):** the bridge keeps its gateway address, and a server on
+  the host's `0.0.0.0` answered a pod on an internal network there (`200`); with
+  `-o com.docker.network.bridge.gateway_mode_ipv4=isolated` (and `ipv6`) the same probe got nothing. The launcher creates the
+  pod's network that way. The spike's own bypass tests (DNS, UDP, direct connections) did not include a host service.
+
 - The proxy sees the host name of a `CONNECT` and not what is sent. An allowed host that is a CDN or shared service
   (domain fronting, a GitHub repository the session may write to) can still be a channel.
 - The host list says nothing about which image or repository is fetched: `registry-1.docker.io` allows every image on Docker Hub.

@@ -739,6 +739,7 @@ fi
 #   itself) and refuses everything else, IP addresses and names that resolve to a non-public address included. The proxy
 #   variables are set in the pod, so what honours them works for the listed hosts and what ignores them fails closed.
 #   It sees the name of a host, not what is sent: an allowed host that others can write to can still be a channel.
+#   (Its bridge has no gateway address either, or the pod could reach the host's own services around the proxy.)
 #   Per-run resources like the sidecar's (RUN_ID in every name, found again by label, removed on every exit path), and
 #   the same background-job path for the pod, so the launcher is still there when it ends.
 #   The image is pinned by digest and kept current by Renovate; the integration tests are what vouches for an update.
@@ -879,7 +880,12 @@ static_resources:
         dns_cache_config: *dns
 YAML
   chmod 644 "$PROXY_DIR/envoy.yaml"
-  docker network create --internal "$PROXY_INT" >/dev/null || die "Could not create the pod's network."
+  # --internal alone leaves the bridge's gateway address on the network, and through it the host's own services (measured:
+  # a pod on an internal network got an answer from a server on the host's 0.0.0.0 at the gateway address). Isolated gateway
+  # mode gives the bridge no address, so the pod has nothing but the proxy to talk to. It needs a Docker that knows the
+  # option (28 or newer); an older one fails here, and the session does not start without it.
+  docker network create --internal -o com.docker.network.bridge.gateway_mode_ipv4=isolated -o com.docker.network.bridge.gateway_mode_ipv6=isolated "$PROXY_INT" >/dev/null \
+    || die "Could not create the pod's network: NET=allow needs a Docker with isolated gateway mode (version 28 or newer)."
   docker network create "$PROXY_EXT" >/dev/null || die "Could not create the proxy's network."
   printf '%s●%s Starting egress proxy (%s hosts allowed)...\n' "$BOLD" "$RESET" "${#_allow[@]}" >&2
   # Read-only, no capabilities, no new privileges, a small /tmp; its user is the image's (65532).
