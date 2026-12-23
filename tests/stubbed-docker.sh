@@ -651,8 +651,9 @@ test_net_allow_docker_version() {   # an older daemon ignores the isolated gatew
   setup_case; launch NET=allow STUB_DOCKER_VERSION=29.10.1 -- true; rc_is 0
 }
 test_net_allow_state_dir() {   # the proxy's configuration is not kept where the pod can write: not in the project, not in the agent's state dir, also through a symlink
-  setup_case; mkdir -p "$PROJ/st"; ln -s "$PROJ/st" "$CASE/link"; mkdir -p "$H/.claude-pod/st"
-  local x; for x in "$PROJ/st" "$CASE/link" "$H/.claude-pod/st" "$PROJ"; do
+  setup_case; mkdir -p "$PROJ/st" "$CASE/elsewhere"; ln -s "$PROJ/st" "$CASE/link"; mkdir -p "$H/.claude-pod/st"
+  ln -s "$CASE/elsewhere" "$PROJ/pivot"   # a link in the project that leads out: the pod can retarget it
+  local x; for x in "$PROJ/st" "$CASE/link" "$H/.claude-pod/st" "$PROJ" "$H/config/agent-pod/claude-skills" "$PROJ/pivot"; do
     launch NET=allow XDG_STATE_HOME="$x" -- true
     rc_is 1; in_out 'which the pod can write'; not_logged '^(run |network create)'
   done
@@ -2905,12 +2906,10 @@ done' tests/published-base-tag.sh || rc=1
   mutate test_net_allow_docker_version '  [ "${_dv%%.*}" -ge 28 ] || die' '  [ "${_dv%%.*}" -ge 27 ] || die' || rc=1
   mutate test_net_allow_docker_version '  case "${_dv%%.*}" in ""|*[!0-9]*) die' '  case "${_dv%%.*}" in *[!0-9]*) die' || rc=1
   mutate test_net_allow_docker_version '  case "${_dv%%.*}" in ""|*[!0-9]*) die' '  case "${_dv%%.*}" in "") die' || rc=1
-  mutate test_net_allow_state_dir '    case "$_proxy_real" in "$_w"/*) die' '    case "$_proxy_real" in "$_w"/nothing/*) die' || rc=1
-  mutate test_net_allow_state_dir '  _proxy_real="$(cd "$_proxy_root" && pwd -P)/"' '  _proxy_real="$_proxy_root/"' || rc=1
-  mutate test_net_allow_state_dir 'for _w in "$(pwd -P)" "$(cd "$A_STATE_DIR" 2>/dev/null && pwd -P || echo "$A_STATE_DIR")"; do' 'for _w in "$(cd "$A_STATE_DIR" 2>/dev/null && pwd -P || echo "$A_STATE_DIR")"; do' || rc=1
-  mutate test_net_allow_state_dir 'for _w in "$(pwd -P)" "$(cd "$A_STATE_DIR" 2>/dev/null && pwd -P || echo "$A_STATE_DIR")"; do' 'for _w in "$(pwd -P)"; do' || rc=1
   mutate test_net_allow_planted_symlink '  set -C
 ' '' || rc=1
+  mutate test_net_allow_state_dir '  refuse_writable_path "XDG_STATE_HOME" "$_proxy_root/envoy.yaml"' '  true' || rc=1
+  mutate test_net_allow_state_dir '  refuse_writable_file "XDG_STATE_HOME" "$_proxy_root/envoy.yaml"' '  true' || rc=1
   mutants_finish || rc=1
   return $rc
 }

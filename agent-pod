@@ -803,13 +803,12 @@ if [ "${NET:-}" = allow ]; then
     _pln="$_pln${_pln:+, }\"$_h\", \"$_h:80\""
   done
   # The configuration lives under the state dir on the host. It must not be a place the pod can write (the project folder, the
-  # agent's state dir), or the pod could replace the file or plant a symlink before the proxy reads it. Compared by real path.
+  # agent's state dir, the dirs mounted from the config dir), nor reached through a symlink the pod could retarget, or the pod
+  # could replace the file before the proxy reads it: the checks of the credentials files are used (also for the symlinks).
   _proxy_root="${XDG_STATE_HOME:-$HOME/.local/state}/agent-pod/proxy"
   mkdir -p "$_proxy_root" || die "Could not create a directory for the proxy configuration."
-  _proxy_real="$(cd "$_proxy_root" && pwd -P)/"
-  for _w in "$(pwd -P)" "$(cd "$A_STATE_DIR" 2>/dev/null && pwd -P || echo "$A_STATE_DIR")"; do
-    case "$_proxy_real" in "$_w"/*) die "NET=allow: the state directory ($_proxy_real) is inside $_w, which the pod can write. Set XDG_STATE_HOME to a folder outside it." ;; esac
-  done
+  refuse_writable_path "XDG_STATE_HOME" "$_proxy_root/envoy.yaml"
+  refuse_writable_file "XDG_STATE_HOME" "$_proxy_root/envoy.yaml"
   PROXY_DIR="$(mktemp -d "$_proxy_root/run.XXXXXX")" || die "Could not create a directory for the proxy configuration."
   chmod 755 "$PROXY_DIR"
   # noclobber: an existing file or symlink of that name is an error, never followed
