@@ -2335,6 +2335,20 @@ test_renovate_digest_updates() {   # a digest-only update has no release timesta
     || fail "no packageRule lets digest updates through without a release timestamp: they would be held for ever"
 }
 
+test_integration_canary_cleanup() {   # an interrupted tests/integration.sh run removes the canary container of the NET=allow probe
+  setup_case
+  sed -n '/^cleanup() {/,/^}/p' "$ITEST" >"$CASE/cleanup.sh"
+  [ -s "$CASE/cleanup.sh" ] || fail "could not find cleanup() in tests/integration.sh"
+  grep -q '^CANARY_NAME=' "$ITEST" || fail "CANARY_NAME is not set before the trap can fire"
+  local got
+  # shellcheck disable=SC2034  # read by the sourced cleanup()
+  got="$(BG_PIDS=(); WORK=; CACHE_VOL=x; PRUNE_VOL=y; CANARY_NAME=agent-pod-canary-test
+    sd() { :; }; docker() { echo "docker $*" >>"$CASE/docker.log"; }
+    . "$CASE/cleanup.sh"; cleanup)"
+  got="$(cat "$CASE/docker.log" 2>/dev/null)"
+  grep -qx 'docker rm -f agent-pod-canary-test' <<<"$got" || fail "cleanup() does not remove the canary container (got: $got)"
+}
+
 test_integration_diagnostics() {   # a failed compose step of tests/integration.sh says why; a passing one is quiet; a failed session shows the sidecar log
   setup_case
   # the real step() and compose_up() of the session script, run against a docker that fails or passes
@@ -2936,6 +2950,8 @@ done' tests/published-base-tag.sh || rc=1
             - name: denied' '              - match: {prefix: "/"}
                 route: {cluster: dfp}
             - name: denied' || rc=1
+  mutate test_integration_canary_cleanup 'docker rm -f "$CANARY_NAME" >/dev/null 2>&1   # an interrupted' ': # an interrupted' tests/integration.sh || rc=1
+  mutate test_integration_canary_cleanup 'CANARY_NAME="agent-pod-canary-$$"   # the server' ': # the server' tests/integration.sh || rc=1
   mutants_finish || rc=1
   return $rc
 }

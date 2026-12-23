@@ -98,8 +98,10 @@ CACHE_VOL="agent-pod-docker-$CACHE_HASH"
 # characters, as the launcher requires), so that concurrent runs on one daemon cannot touch each other's.
 PRUNE_VOL="agent-pod-docker-$(printf '%s' "$WORK" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-16)"
 
+CANARY_NAME="agent-pod-canary-$$"   # the server of the NET=allow isolation probe (a container in the daemon's network namespace)
 cleanup() {
   local p
+  docker rm -f "$CANARY_NAME" >/dev/null 2>&1   # an interrupted run must not leave a server listening on the daemon host
   for p in ${BG_PIDS[@]+"${BG_PIDS[@]}"}; do kill "$p" 2>/dev/null; done
   wait 2>/dev/null
   sd volume rm "$CACHE_VOL" "$PRUNE_VOL" >/dev/null 2>&1
@@ -239,7 +241,6 @@ NA_OUT="$WORK/netallow.out"; NA_FAIL0=$FAIL; NA_DONE="$PROJ/netallow.done"
 CANARY_PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("", 0)); print(s.getsockname()[1])' 2>/dev/null)"
 # The canary runs as a container with --network host, i.e. in the network namespace of the daemon, where the pod's bridge is: a rootless
 # daemon has its own, and a server started on this host would then be unreachable for any pod and the probe would prove nothing.
-CANARY_NAME="agent-pod-canary-$$"
 if [ -n "$CANARY_PORT" ]; then docker run -d --rm --network host --name "$CANARY_NAME" agent-pod:claude python3 -m http.server "$CANARY_PORT" --bind 0.0.0.0 >/dev/null 2>&1 || CANARY_PORT=; fi
 start_launcher NET=allow NET_ALLOW="pypi.org *.pypi.org *.pythonhosted.org localhost" -- bash -c '
 p() { local n="$1" c rc; shift; c="$(curl -s -m 25 -o /dev/null -w "%{http_code}/%{http_connect}" "$@" 2>/dev/null)"; rc=$?; echo "$n $c rc=$rc"; }
