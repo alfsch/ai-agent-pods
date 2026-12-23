@@ -188,7 +188,9 @@ if [ -z "${AGENT_POD_NO_UPDATE:-${!A_LEGACY_NO_UPDATE:-}}" ]; then
     # image for the real version so an up-to-date image isn't needlessly rebuilt. The output may carry text around
     # the number ("GitHub Copilot CLI 1.0.101.", "2.1.304 (Claude Code)"), so take the first x.y.z in it.
     if [[ ! "$_installed" =~ ^[0-9] ]]; then
-      _installed="$(docker run --rm "$IMAGE" "$A_BIN" --version 2>/dev/null | grep -oE -m1 '[0-9]+\.[0-9]+\.[0-9]+' || true)"
+      # not `grep -m1` at the end of a pipe: under pipefail its exit code is subject to a race (SC2337)
+      _installed="$(docker run --rm "$IMAGE" "$A_BIN" --version 2>/dev/null || true)"
+      _installed="$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' <<<"$_installed" | head -n1 || true)"
     fi
     if [ "$A_SRC" = github ]; then
       # the redirect of /releases/latest names the tag; no API call, so no rate limit

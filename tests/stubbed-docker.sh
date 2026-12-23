@@ -336,7 +336,7 @@ test_rootless_default_daemon() {   # DOCKER=1 on a rootless default daemon: ever
   setup_case; launch DOCKER=1 STUB_ROOTLESS=1 STUB_ROOTFUL_SOCK=1 STUB_UID=1001 STUB_GID=1001 -- true
   rc_is 0; in_out 'rootful daemon at unix:///var/run/docker.sock'
   logged '^run -d --privileged '; logged '^run --rm .*--user 1001:1001 '; not_logged 'user 0:0'
-  ! tail -n +2 "$STUB_DIR/hosts" | grep -qvE " $ok\$" || fail "a docker call did not go to the rootful daemon"
+  ! grep -qvE " $ok\$" < <(tail -n +2 "$STUB_DIR/hosts") || fail "a docker call did not go to the rootful daemon"
   setup_case; launch DOCKER=1 STUB_ROOTLESS=1 STUB_ROOTFUL_SOCK=1 DOCKER_CONTEXT=rootless -- true   # the context must not hide the rootful daemon
   rc_is 0; in_out 'rootful daemon at unix:///var/run/docker.sock'
   setup_case; launch DOCKER=1 STUB_ROOTLESS=1 -- true
@@ -2247,7 +2247,7 @@ run_mutants() {
   mutate test_cache_conflict '  DOCKER_HINT="env -u DOCKER_CONTEXT DOCKER_HOST=$ROOTFUL_HOST docker"' '  DOCKER_HINT=docker' || rc=1
   mutate test_integration_daemons 'env -u DOCKER_CONTEXT DOCKER_HOST="$_sdhost" docker info' 'DOCKER_HOST="$_sdhost" docker info' tests/integration.sh || rc=1
   mutate test_integration_daemons '&& ! grep -q name=rootless <<<"$_sdsec"' '&& true' tests/integration.sh || rc=1
-  mutate test_integration_daemons "if docker info -f '{{.SecurityOptions}}' 2>/dev/null | grep -q name=rootless; then" 'if true; then' tests/integration.sh || rc=1
+  mutate test_integration_daemons 'if grep -q name=rootless <<<"$_sdsec"; then' 'if true; then' tests/integration.sh || rc=1
   mutate test_rootless_default_daemon 'if [ -n "${DOCKER:-}" ]; then case "$_sec" in *name=rootless*)' 'if true; then case "$_sec" in *name=rootless*)' || rc=1
   mutate test_rootless_default_daemon '*name=rootless*) die "DOCKER=1 does not work' '*name=nothing*) die "DOCKER=1 does not work' || rc=1
   mutate test_rootless_user '*name=rootless*) POD_USER=0:0' '*name=nothing*) POD_USER=0:0' || rc=1
@@ -2503,7 +2503,7 @@ fi' Dockerfile.base || rc=1
   mutate test_update_check  '"$_newest" != "$_installed"' 'false' || rc=1
   mutate test_update_check  $'if [ "$A_SRC" = github ]; then\n      # the redirect' $'if false; then\n      # the redirect' || rc=1
   mutate test_update_check  '${AGENT_POD_NO_UPDATE:-${!A_LEGACY_NO_UPDATE:-}}' '${AGENT_POD_NO_UPDATE:-${CLAUDE_POD_NO_UPDATE:-${COPILOT_POD_NO_UPDATE:-}}}' || rc=1
-  mutate test_update_check  "grep -oE -m1 '[0-9]+\\.[0-9]+\\.[0-9]+'" "sed -n 's/^\\([0-9][0-9.]*\\).*/\\1/p'" || rc=1
+  mutate test_update_check  "grep -oE '[0-9]+\\.[0-9]+\\.[0-9]+' <<<" "sed -n 's/^\\([0-9][0-9.]*\\).*/\\1/p' <<<" || rc=1
   mutate test_stdin_reaches_pod '"${RUN_CMD[@]}" <&0 &' '"${RUN_CMD[@]}" &' || rc=1
   mutate test_rebuild_on_repo_change '"$(_label agent-pod.build)" != "$_want"' '"$(_label agent-pod.build)" = "$_want"' || rc=1
   mutate test_rebuild_on_repo_change '"$A_VERSION_VAR=${_asked:-$A_CHANNEL}"' '"$A_VERSION_VAR=$A_CHANNEL"' || rc=1
