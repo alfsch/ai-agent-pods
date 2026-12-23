@@ -237,7 +237,10 @@ section "session: NET=allow (egress proxy: only the listed hosts, in a real pod)
 # which needs no outside host. The canary is a server on the host's own 0.0.0.0: the pod must not reach it around the proxy.
 NA_OUT="$WORK/netallow.out"; NA_FAIL0=$FAIL; NA_DONE="$PROJ/netallow.done"
 CANARY_PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("", 0)); print(s.getsockname()[1])' 2>/dev/null)"
-if [ -n "$CANARY_PORT" ]; then (cd "$WORK" && exec python3 -m http.server "$CANARY_PORT" --bind 0.0.0.0 >/dev/null 2>&1) & CANARY_PID=$!; BG_PIDS+=("$CANARY_PID"); fi
+# The canary runs as a container with --network host, i.e. in the network namespace of the daemon, where the pod's bridge is: a rootless
+# daemon has its own, and a server started on this host would then be unreachable for any pod and the probe would prove nothing.
+CANARY_NAME="agent-pod-canary-$$"
+if [ -n "$CANARY_PORT" ]; then docker run -d --rm --network host --name "$CANARY_NAME" agent-pod:claude python3 -m http.server "$CANARY_PORT" --bind 0.0.0.0 >/dev/null 2>&1 || CANARY_PORT=; fi
 start_launcher NET=allow NET_ALLOW="pypi.org *.pypi.org *.pythonhosted.org localhost" -- bash -c '
 p() { local n="$1" c rc; shift; c="$(curl -s -m 25 -o /dev/null -w "%{http_code}/%{http_connect}" "$@" 2>/dev/null)"; rc=$?; echo "$n $c rc=$rc"; }
 echo "proxy-env $HTTPS_PROXY $https_proxy $NODE_USE_ENV_PROXY"
@@ -302,9 +305,9 @@ check "NET=allow: Node's fetch to another host fails"           na '^node-denied
 check "NET=allow: the pod has no DNS of its own"               na '^dns-silent$'
 check "NET=allow: the probes ran against this session's own proxy, pod and network" test -n "$NA_SCOPE_OK"
 check "NET=allow: a server on the host is not reachable around the proxy (bridge address)" test -n "$NA_SCOPE_OK" -a -n "$CANARY_PORT" -a -n "$NA_GW" -a "$NA_CANARY" = 000
-check "NET=allow: ... and the canary does run on the host"     bash -c "[ -n '$CANARY_PORT' ] && [ \"\$(curl -s -m 5 -o /dev/null -w '%{http_code}' 'http://127.0.0.1:$CANARY_PORT/')\" = 200 ]"
+check "NET=allow: ... and the canary does run in the daemon's namespace" bash -c "[ -n '$CANARY_PORT' ] && [ \"\$(docker exec '$CANARY_NAME' curl -s -m 5 -o /dev/null -w '%{http_code}' 'http://127.0.0.1:$CANARY_PORT/')\" = 200 ]"
 check "NET=allow: the agent starts"                            na '^agent-starts$'
-[ -z "${CANARY_PID:-}" ] || { kill "$CANARY_PID" 2>/dev/null; wait "$CANARY_PID" 2>/dev/null; }
+docker rm -f "$CANARY_NAME" >/dev/null 2>&1 || true
 [ "$FAIL" = "$NA_FAIL0" ] || { echo "  NET=allow session output:"; indent <"$NA_OUT"; echo "  proxy log:"; printf '%s\n' "$NA_LOG" | tail -n 30 | indent; echo "  canary: port '$CANARY_PORT' gateway '$NA_GW' answer '$NA_CANARY'"; }
 
 section "cache (DOCKER_CACHE=1)"
