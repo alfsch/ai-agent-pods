@@ -63,9 +63,13 @@ Notes from getting it to run:
 http_port 3128
 acl allowed dstdomain "/etc/squid/allowed.txt"
 acl SSL_ports port 443
+acl Safe_ports port 80 443
 acl CONNECT method CONNECT
 acl ipliteral dstdom_regex ^[0-9.]+$ ^\[.*\]$
+acl private_dst dst 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 ::1 fc00::/7 fe80::/10
 http_access deny ipliteral
+http_access deny !Safe_ports
+http_access deny private_dst
 http_access deny CONNECT !SSL_ports
 http_access allow allowed
 http_access deny all
@@ -93,7 +97,9 @@ with the pinned image (squid 6.14 on 24.04, hardened).
 | plain HTTP to another host | `403` from the proxy |
 | HTTPS to another host | `CONNECT` refused, `403` |
 | HTTPS to an **IP address** through the proxy (`1.1.1.1`) | refused (the `ipliteral` rule) |
-| allowed host on another port (`pypi.org:8443`) | refused (only 443 for `CONNECT`) |
+| allowed host on another port (`pypi.org:8443`, `CONNECT`) | refused (only 443 for `CONNECT`) |
+| allowed host on another port, plain HTTP (`http://pypi.org:8080`) | refused with the `Safe_ports` rule (80 and 443); without it the proxy forwards it |
+| an allowed **name that resolves to a private address** (`10.0.2.2.nip.io` with `.nip.io` allowed; `10.0.2.2` is the rootless daemon's gateway) | without the `private_dst` rule: passes the rules (`503`, the proxy tried to connect; a refusal is `403`); with it: `403` for plain HTTP and for `CONNECT` |
 | a subdomain of an exact entry (`www.github.com` with `github.com`) | refused: write `.github.com` to allow both |
 | bypass: `curl --noproxy '*'` by name | `Could not resolve host` |
 | bypass: by IP address (`1.1.1.1:443`) | `Failed to connect` |
@@ -123,6 +129,21 @@ example.org:443 - HIER_NONE/- text/html` (epoch time, client address, result, me
 every line with `TCP_DENIED`. That is all #79 needs; the launcher reads it with `docker logs` before it removes the proxy,
 or follows it into a host file for #81.
 
+### Names that resolve to non-public addresses (found in review of this note)
+
+The `ipliteral` rule refuses addresses written as such, not names that resolve to one. An allowed name, above all a
+wildcard over a domain where others can create names (`*.github.io`, a storage service, a dynamic DNS domain), can point at
+loopback, the LAN, a cloud metadata address or the rootless daemon's gateway, and the proxy can reach what the pod cannot.
+Squid's `dst` ACL resolves the name and matches the address, so `private_dst` before the allow rule closes it; `Safe_ports`
+does the same for the ports of plain HTTP (the `CONNECT` port rule never covered them).
+
+Limits of the test: the resolver of this sandbox filtered most private answers (`127.0.0.1`, `192.168.x.x`, `169.254.x.x`
+came back empty), so only the `10.0.2.2` name could be shown end to end; the rule is a plain address range and does not
+depend on that. Nothing listened on the destination, so the result is "the rules let the request through" and not "data
+reached a service". Whether squid connects to the very addresses it checked, when a name changes between the check and the
+connection (rebinding), was not tested. The ranges are the usual non-public ones; a deployment inside a network that uses
+other private ranges needs them added.
+
 ## Things the launcher must do
 
 - **Set both spellings of the proxy variables**: `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy` (and
@@ -133,6 +154,7 @@ or follows it into a host file for #81.
   it (it then fails closed with `EAI_AGAIN`); with it, an allowed host answers and a denied one gives `fetch failed`. Claude
   Code and Copilot CLI are Node programs and goose is not: **none of the three agents was tested against the proxy**
   (that needs a login), so the integration test of #75 has to start each agent through the proxy.
+- **Deny non-public destinations** (`private_dst` above) as well as IP literals, and keep plain HTTP to ports 80 and 443.
 - **Deny IP literals** in the proxy (done above). Squid also answers a `CONNECT` to an address by looking its name up in
   reverse DNS and matching that against `dstdomain`, so without the rule an address whose name is on the list would pass.
 - **Map `*.example.org` to `.example.org`**. Squid's `dstdomain` cannot say "subdomains but not the domain itself" without
