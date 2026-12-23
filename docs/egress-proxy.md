@@ -35,7 +35,7 @@ Why not the others (the comparison with Envoy, HAProxy and linkerd2-proxy is in 
 ## Comparison: Envoy, HAProxy, linkerd2-proxy, g3proxy
 
 The same client matrix, run against each proxy in a hardened container (read-only root, `--cap-drop ALL`,
-`no-new-privileges`) on the same internal network. Squid is the one that passes everything.
+`no-new-privileges`) on the same internal network. Squid, Envoy and g3proxy pass everything; HAProxy and linkerd2-proxy do not.
 
 | | squid 6.14 (24.04) | Envoy 1.40.2 distroless | HAProxy 3.2.29 alpine | linkerd2-proxy 2.210 | g3proxy 1.12.4 alpine |
 |---|---|---|---|---|---|
