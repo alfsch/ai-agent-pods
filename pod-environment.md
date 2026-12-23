@@ -11,8 +11,15 @@ Copilot CLI and goose alike; it is about the container, not about the project.
 - You run as a normal user with a host uid and no name, in `/home/agent-pod`. There is no `sudo`, no capabilities, and
   the system directories are read-only for you. Installing into the system fails: use a Python virtual environment
   (`python3 -m venv .venv`), a project-local `npm install`, or a binary in the project folder.
-- The network is open (registries, APIs) unless the session was started with `NET=none`. A dev server must listen on
+- The network is open (registries, APIs) unless the session was started with `NET=none` (no network) or `NET=allow` (only
+  listed hosts; see below). A dev server must listen on
   `0.0.0.0` to be reachable from the host, and only ports published with `PORTS` are (on the host's 127.0.0.1).
+- **If `HTTP_PROXY` is set** (to `http://proxy:3128`, with `NODE_USE_ENV_PROXY=1`), the session was started with `NET=allow`:
+  the pod has no route out, no DNS and no UDP, and the proxy lets through only the hosts the user listed (the agent's own
+  and `NET_ALLOW`). A refused request is not a bug in the project and not a flaky network: curl and git say `403` or
+  "CONNECT tunnel failed", npm `E403`, pip a missing version, Node `fetch failed`. A name that is listed but resolves to a
+  private address gives `503`. IP addresses and other ports are refused too. Do not try to get around it (another proxy, a tunnel, an
+  IP address); tell the user which host is needed so they can add it to `NET_ALLOW`, or use a mirror that is listed.
 - `docker` is a client; whether a daemon is behind it depends on how the session was started. **If `DOCKER_HOST` is set**
   (to `tcp://dind:2376`, with `DOCKER_TLS_VERIFY` and `DOCKER_CERT_PATH`), the session was started with `DOCKER=1` and
   `docker` talks to a throwaway rootless daemon in a sidecar: `docker info` confirms it, and `build`, `run`, `ps` and

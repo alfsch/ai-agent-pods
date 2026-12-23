@@ -71,12 +71,13 @@ BG_PIDS=()
 # before is what the tests left behind. Sessions of other users of this daemon, starting or ending, do not matter.
 # Fails when any listing fails: an empty list from a broken Docker must not look like "nothing left".
 _snap() {   # _snap <docker command> <prefix>
-  local a b c d
+  local a b c d e
   a="$($1 ps -a --filter label=agent-pod.run --format 'sidecar {{.Names}}' 2>/dev/null)" || return 1
   b="$($1 ps -a --filter name=agent-pod-run- --format 'pod {{.Names}}' 2>/dev/null)" || return 1
   c="$($1 network ls --filter name=agent-pod-net- --format 'network {{.Name}}' 2>/dev/null)" || return 1
   d="$($1 volume ls --filter name=agent-pod-certs- --format 'volume {{.Name}}' 2>/dev/null)" || return 1
-  printf '%s\n%s\n%s\n%s\n' "$a" "$b" "$c" "$d" | sed "/^\$/d;s/^/$2/"
+  e="$($1 network ls --filter name=agent-pod-int- --filter name=agent-pod-ext- --format 'network {{.Name}}' 2>/dev/null)" || return 1
+  printf '%s\n%s\n%s\n%s\n%s\n' "$a" "$b" "$c" "$d" "$e" | sed "/^\$/d;s/^/$2/"
 }
 # both daemons when there are two: a leak on the rootful one counts as much as one on the default
 snapshot() {
@@ -230,6 +231,42 @@ grep '^TIMING ' "$SESSION_OUT" | sed 's/^TIMING /     (/; s/$/)/'
 section "exit code of the pod is the exit code of the launcher"
 run_launcher DOCKER=1 -- sh -c 'exit 7' >"$WORK/exit.out" 2>&1; rc=$?
 if [ "$rc" = 7 ]; then ok "pod exit 7 -> launcher exit 7"; else fail "pod exit 7 -> launcher exit 7 (got $rc)"; tail -n 20 "$WORK/exit.out" | indent; fi
+
+section "session: NET=allow (egress proxy: only the listed hosts, in a real pod)"
+# localhost is an allowed name that resolves to a non-public address: the proxy must refuse it, which needs no outside host.
+NA_OUT="$WORK/netallow.out"; NA_FAIL0=$FAIL
+run_launcher NET=allow NET_ALLOW="pypi.org localhost" -- bash -c '
+p() { local n="$1" c rc; shift; c="$(curl -s -m 25 -o /dev/null -w "%{http_code}" "$@" 2>/dev/null)"; rc=$?; echo "$n $c rc=$rc"; }
+echo "proxy-env $HTTPS_PROXY $https_proxy $NODE_USE_ENV_PROXY"
+p https-allowed https://pypi.org/simple/
+p http-allowed http://pypi.org/
+p https-denied https://example.org/
+p http-denied http://example.org/
+p https-ip-literal https://1.1.1.1/
+p http-ip-literal http://1.1.1.1/
+p https-other-port https://pypi.org:8443/
+p connect-port-80 -p http://pypi.org/
+p direct-by-name --noproxy "*" https://pypi.org/
+p direct-by-ip --noproxy "*" https://1.1.1.1/
+p private-name-http --noproxy "" http://localhost/
+p private-name-connect --noproxy "" https://localhost/
+getent hosts example.org >/dev/null 2>&1 && echo dns-answers || echo dns-silent
+claude --version >/dev/null 2>&1 && echo agent-starts || echo agent-fails
+' >"$NA_OUT" 2>&1
+na() { grep -qE "$1" "$NA_OUT"; }
+check "NET=allow: the pod gets the proxy variables"            na '^proxy-env http://proxy:3128 http://proxy:3128 1$'
+check "NET=allow: HTTPS to a listed host works"                na '^https-allowed 200 rc=0$'
+check "NET=allow: plain HTTP to a listed host works"           na '^http-allowed (200|301) rc=0$'
+check "NET=allow: HTTPS to another host is refused"            na '^https-denied 000 rc=(56|35|7)$'
+check "NET=allow: plain HTTP to another host gets 403"         na '^http-denied 403 rc=0$'
+check "NET=allow: an IP address is refused (HTTPS and HTTP)"   bash -c "grep -qE '^https-ip-literal 000 ' '$NA_OUT' && grep -qE '^http-ip-literal 403 ' '$NA_OUT'"
+check "NET=allow: a listed host on another port is refused"    na '^https-other-port 000 '
+check "NET=allow: CONNECT to port 80 is refused"               na '^connect-port-80 000 '
+check "NET=allow: without the proxy there is no way out (name and IP)" bash -c "grep -qE '^direct-by-name 000 rc=[1-9]' '$NA_OUT' && grep -qE '^direct-by-ip 000 rc=[1-9]' '$NA_OUT'"
+check "NET=allow: a listed name that resolves to a non-public address is refused" bash -c "grep -qE '^private-name-http 503 ' '$NA_OUT' && grep -qE '^private-name-connect 000 ' '$NA_OUT'"
+check "NET=allow: the pod has no DNS of its own"               na '^dns-silent$'
+check "NET=allow: the agent starts"                            na '^agent-starts$'
+[ "$FAIL" = "$NA_FAIL0" ] || { echo "  NET=allow session output:"; indent <"$NA_OUT"; }
 
 section "cache (DOCKER_CACHE=1)"
 CACHE_IMG=

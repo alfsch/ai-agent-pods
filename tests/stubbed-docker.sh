@@ -34,6 +34,7 @@ AGENT="${AGENT-claude}"
 #   STUB_NAME_CONFLICT=1  `docker run -d` fails like a taken container name
 #   STUB_SIDECAR_DEAD=1   sidecar never becomes ready and is reported as exited, with a rootlesskit log
 #   STUB_READY_AFTER=N    sidecar becomes ready after N failed `exec` probes (1000 = never)
+#   STUB_PROXY_STARTING=1 the egress proxy (NET=allow) never logs that it is ready; STUB_SIDECAR_DEAD=1 also makes it exit at once
 #   STUB_VOLUME_EXISTS=1  `volume inspect` succeeds (cache reuse)
 #   STUB_RM_INUSE / STUB_RM_MISSING   space-separated volume names for which `volume rm` fails
 #                         with the real Docker 28 wording ("volume is in use" / "no such volume")
@@ -127,6 +128,8 @@ case "$1" in
       if [ -n "${STUB_NAME_CONFLICT:-}" ]; then
         echo 'docker: Error response from daemon: Conflict. The container name is already in use.' >&2; exit 125
       fi
+      # the egress proxy: keep the configuration it is given (the launcher removes its directory at the end)
+      for a in "$@"; do case "$a" in *:/etc/envoy/envoy.yaml:ro) cp "${a%:/etc/envoy/envoy.yaml:ro}" "$STUB_DIR/envoy.yaml" ;; esac; done
       : > "$STUB_DIR/sidecar"; echo sidecarid; exit 0
     fi
     [ -z "${STUB_POD_STDIN:-}" ] || cat > "$STUB_DIR/pod-stdin"   # what the pod receives on stdin
@@ -157,7 +160,10 @@ case "$1" in
     n="$(cat "$STUB_DIR/probes" 2>/dev/null || echo 0)"; echo $((n + 1)) > "$STUB_DIR/probes"
     [ "$n" -ge "${STUB_READY_AFTER:-0}" ]; exit ;;
   inspect) [ -n "${STUB_SIDECAR_DEAD:-}" ] && echo false || echo true; exit 0 ;;
-  logs) [ -z "${STUB_SIDECAR_DEAD:-}" ] || echo '[rootlesskit:parent] error: fork/exec /proc/self/exe: operation not permitted'; exit 0 ;;
+  logs)
+    [ -z "${STUB_SIDECAR_DEAD:-}" ] || echo '[rootlesskit:parent] error: fork/exec /proc/self/exe: operation not permitted'
+    [ -n "${STUB_PROXY_STARTING:-}${STUB_SIDECAR_DEAD:-}" ] || echo '[info][main] [source/server/server.cc:1098] starting main dispatch loop'
+    exit 0 ;;
   ps) [ ! -e "$STUB_DIR/sidecar" ] || echo sidecarid; exit 0 ;;
   stop)
     # Stopping the pod ends the stub pod; its own exit code (143) is what the launcher must report.
@@ -532,6 +538,95 @@ test_int_hup_running() {   # INT/HUP while the pod runs: pod stopped first, then
     wait_for "$STUB_DIR/pod-running"; kill -"$sig" "$LPID"; finish_bg
     rc_is 143; order '^stop -t 10 agent-pod-run-' '^rm -f -v sidecarid' '^network rm' '^volume rm agent-pod-certs-'
   done
+}
+test_net_allow_sequence() {   # NET=allow: networks, proxy, pod and cleanup in order; the pod only sees the internal network; one run id
+  setup_case; launch NET=allow NET_ALLOW="example.org *.example.com" STUB_POD_EXIT=7 -- true
+  rc_is 7
+  order '^network create --internal agent-pod-int-' '^network create agent-pod-ext-' '^run -d --name agent-pod-proxy-' \
+        '^network connect --alias proxy agent-pod-int-' '^run --rm .*--name agent-pod-run-' \
+        '^rm -f agent-pod-run-' '^ps -aq --filter label=agent-pod.run=' '^rm -f sidecarid' '^network rm agent-pod-int-' '^network rm agent-pod-ext-'
+  logged '^run -d --name agent-pod-proxy-.* --network agent-pod-ext-.*--read-only --cap-drop=ALL --security-opt=no-new-privileges'
+  logged '^run -d .*-v .*/envoy.yaml:/etc/envoy/envoy.yaml:ro envoyproxy/envoy:distroless-v[0-9.]+@sha256:[0-9a-f]{64}$'
+  logged '^run --rm .*--network=agent-pod-int-'
+  logged '^run --rm .*-e HTTP_PROXY=http://proxy:3128 -e HTTPS_PROXY=http://proxy:3128 -e http_proxy=http://proxy:3128 -e https_proxy=http://proxy:3128 -e NO_PROXY=localhost,127.0.0.1,::1 -e no_proxy=localhost,127.0.0.1,::1 -e NODE_USE_ENV_PROXY=1'
+  logged '^run --rm .* --init '
+  not_logged '^run --rm .*--network=(agent-pod-ext|bridge|host)'
+  local int ext rmint rmext
+  int="$(sed -n 's/^network create --internal //p' "$STUB_LOG")"; ext="$(sed -n 's/^network create agent-pod-ext/agent-pod-ext/p' "$STUB_LOG")"
+  rmint="$(sed -n 's/^network rm \(agent-pod-int-.*\)$/\1/p' "$STUB_LOG")"; rmext="$(sed -n 's/^network rm \(agent-pod-ext-.*\)$/\1/p' "$STUB_LOG")"
+  [ -n "$int" ] && [ "$int" = "$rmint" ] && [ -n "$ext" ] && [ "$ext" = "$rmext" ] || fail "cleanup removed '$rmint' and '$rmext', run created '$int' and '$ext'"
+  [ "$(sed -n 's/.*label=agent-pod.run=//p' "$STUB_LOG" | head -n1)" = "${int#agent-pod-int-}" ] || fail "run id differs between resources"
+}
+test_net_allow_config() {   # the proxy's configuration: the agent's hosts and NET_ALLOW, in the right virtual hosts; removed at the end
+  setup_case; launch NET=allow NET_ALLOW="Example.ORG,*.example.com  example.org" -- true
+  rc_is 0
+  local c="$STUB_DIR/envoy.yaml"; [ -s "$c" ] || fail "the proxy got no configuration"
+  grep -qF -- 'domains: ["api.anthropic.com:443", "claude.ai:443", "platform.claude.com:443", "console.anthropic.com:443", "example.org:443", "*.example.com:443"]' "$c" || fail "tunnel hosts"
+  grep -qF -- '"example.org", "example.org:80", "*.example.com", "*.example.com:80"]' "$c" || fail "plain hosts"
+  [ "$(grep -c 'example.org' "$c")" = 2 ] || fail "a repeated host (other case) is listed once per virtual host"
+  grep -qF -- 'domains: ["*"]' "$c" || fail "catch-all"
+  grep -qE -- '^ +resolved_address_filter:$' "$c" || fail "no filter for resolved non-public addresses"
+  grep -qF -- 'address_prefix: 10.0.0.0' "$c" || fail "the private ranges are not filtered"
+  local plain; plain="$(sed -n '/name: plain/,/name: denied/p' "$c")"
+  grep -qF -- 'connect_matcher: {}}' <<<"$plain" || fail "CONNECT to port 80 is not refused explicitly"
+  local d; d="$(sed -n 's/^run -d .* -v \(.*\)\/envoy.yaml:\/etc\/envoy\/envoy.yaml:ro .*$/\1/p' "$STUB_LOG")"
+  [ -n "$d" ] && [ ! -e "$d" ] || fail "the configuration directory '$d' is still there"
+}
+test_net_allow_agent_hosts() {   # each agent brings its own hosts; one without (goose) needs NET_ALLOW
+  local a; for a in claude:api.anthropic.com copilot:api.githubcopilot.com; do
+    setup_case; AGENT=${a%%:*} launch NET=allow -- true; rc_is 0
+    grep -qF -- "\"${a#*:}:443\"" "$STUB_DIR/envoy.yaml" || fail "${a%%:*}: ${a#*:} is not allowed"
+  done
+  setup_case; AGENT=goose launch NET=allow -- true
+  rc_is 1; in_out 'NET_ALLOW'; not_logged '^(run|network)'
+  setup_case; AGENT=goose launch NET=allow NET_ALLOW=api.openai.com -- true; rc_is 0
+  grep -qF -- '"api.openai.com:443"' "$STUB_DIR/envoy.yaml" || fail "goose: NET_ALLOW is not used"
+}
+test_net_allow_validation() {   # a misspelled NET, a bad host, or a combination that does not work yet starts nothing
+  local c _e; for c in "NET=alow" "NET=ALLOW" "NET=allow DOCKER=1" "NET=allow PORTS=3000" \
+      'NET=allow NET_ALLOW=*' 'NET=allow NET_ALLOW=*.' 'NET=allow NET_ALLOW=-x.org' 'NET=allow NET_ALLOW=x-.org' 'NET=allow NET_ALLOW=a..b' \
+      'NET=allow NET_ALLOW=.x.org' 'NET=allow NET_ALLOW=x.org.' 'NET=allow NET_ALLOW=http://x.org' 'NET=allow NET_ALLOW=x.org/a' \
+      'NET=allow NET_ALLOW=x.org:443' 'NET=allow NET_ALLOW=a"],x:["' 'NET=allow NET_ALLOW=a_b.org' 'NET=allow NET_ALLOW=*.*.org' 'NET=allow NET_ALLOW=1.2.3.4/8' \
+      'NET=allow NET_ALLOW=x.org-' 'NET=allow NET_ALLOW=x.-org' 'NET=allow NET_ALLOW=1.2.3.4' 'NET=allow NET_ALLOW=*.10.0' 'NET=allow NET_ALLOW=8888'; do
+    setup_case; read -r -a _e <<<"$c"; launch "${_e[@]}" -- true
+    rc_is 1; not_logged '^(run|network|volume|rm|ps)'
+  done
+}
+test_net_allow_valid_hosts() {   # names that are fine: hyphens inside a label, digits, a single label, upper case, a wildcard
+  local h; for h in a-b.org '*.a-b.org' A1.Example.ORG localhost 'x.y.z.example.org' '*.example.org' 'x1.2y.org' '1password.com'; do
+    setup_case; launch NET=allow NET_ALLOW="$h" -- true
+    rc_is 0; [ -s "$STUB_DIR/envoy.yaml" ] || fail "'$h' was refused"
+  done
+}
+test_net_allow_proxy_dead() {   # a proxy that exits at start: reported with its log, everything removed, no pod
+  setup_case; launch NET=allow STUB_SIDECAR_DEAD=1 -- true
+  rc_is 1; in_out 'proxy exited during startup'; not_logged '^run --rm'
+  order '^rm -f sidecarid' '^network rm agent-pod-int-' '^network rm agent-pod-ext-'
+}
+test_net_allow_term_startup() {   # SIGTERM while the proxy starts: 143 and everything removed
+  setup_case; launch_bg NET=allow STUB_PROXY_STARTING=1 -- true
+  wait_for "$STUB_DIR/sidecar"; sleep 1.5; kill -TERM "$LPID"; finish_bg
+  rc_is 143; not_logged '^run --rm'; order '^rm -f sidecarid' '^network rm agent-pod-int-' '^network rm agent-pod-ext-'
+}
+test_net_allow_term_running() {   # SIGTERM, INT and HUP while the pod runs: the pod is stopped first, then the proxy and the networks go
+  local sig; for sig in TERM INT HUP; do
+    setup_case; launch_bg NET=allow STUB_POD_SLEEP=60 -- sleep 60
+    wait_for "$STUB_DIR/pod-running"; kill -"$sig" "$LPID"; finish_bg
+    rc_is 143; order '^stop -t 10 agent-pod-run-' '^rm -f sidecarid' '^network rm agent-pod-int-' '^network rm agent-pod-ext-'
+  done
+}
+test_net_allow_double_term() {   # a second SIGTERM during the cleanup must not cut it short
+  setup_case; launch_bg NET=allow STUB_POD_SLEEP=60 STUB_NETRM_SLEEP=2 -- sleep 60
+  wait_for "$STUB_DIR/pod-running"; kill -TERM "$LPID"
+  local _; for _ in $(seq 1 100); do grep -q '^network rm' "$STUB_LOG" && break; sleep 0.1; done
+  sleep 0.5; kill -TERM "$LPID" 2>/dev/null; finish_bg
+  logged '^network rm agent-pod-ext-'
+}
+test_net_default_open() {   # without NET the network is the default one: no proxy, no variables, and still exec
+  setup_case; launch -- true; rc_is 0
+  not_logged 'agent-pod-(proxy|int|ext)-'; not_logged 'HTTP_PROXY|NODE_USE_ENV_PROXY'
+  setup_case; launch NET=none -- true; rc_is 0
+  logged '^run --rm .*--network=none'; not_logged 'agent-pod-(proxy|int|ext)-'
 }
 test_stop_signal() {   # only the default (interactive) shell is stopped with SIGHUP; see the comment in the launcher
   setup_case; launch DOCKER=1 --
@@ -2206,6 +2301,24 @@ EOS
   grep -q 'logs -f "\$_id" >"\$SIDECAR_LOG"' "$ITEST" || fail "tests/integration.sh no longer follows the log of the sidecar while the session runs"
 }
 
+test_pod_environment_net_allow() {   # the agent is told how to recognise a NET=allow session and not to work around it
+  local b; b="$(sed -n '/If `HTTP_PROXY` is set/,/^- /p' "$PODENV")"
+  [ -n "$b" ] || fail "$PODENV has no bullet for NET=allow"
+  for need in 'NET=allow' 'http://proxy:3128' 'NODE_USE_ENV_PROXY=1' 'no route out' 'NET_ALLOW' '`403`' '`503`' 'Do not try to get around it'; do
+    [[ "$b" == *"$need"* ]] || fail "the NET=allow bullet of $PODENV does not say: $need"
+  done
+}
+test_renovate_envoy_pin() {   # the Envoy image of the egress proxy is pinned by tag and digest, and Renovate can read that pin (and its prefixed tag)
+  command -v jq >/dev/null 2>&1 || fail "this test needs jq"
+  local l; l="$(grep -E '^PROXY_IMAGE=' "$LAUNCHER")"
+  [[ "$l" =~ ^PROXY_IMAGE=\"envoyproxy/envoy:distroless-v[0-9.]+@sha256:[0-9a-f]{64}\"$ ]] || fail "the launcher no longer pins the Envoy image by tag and digest: $l"
+  jq -e --arg l "$l" '[.customManagers[] | select((.managerFilePatterns // []) | index("/^agent-pod$/")) | select(.matchStrings[0] | test("PROXY_IMAGE")) | . as $m | select($l | test($m.matchStrings[0]))] | length == 1' "$RENOVATEJSON" >/dev/null \
+    || fail "no Renovate manager reads the PROXY_IMAGE pin of the launcher"
+  jq -e '[.customManagers[] | select(.matchStrings[0] | test("PROXY_IMAGE")) | select((.versioningTemplate // "") | startswith("regex:"))] | length == 1' "$RENOVATEJSON" >/dev/null \
+    || fail "the Envoy tag has a prefix (distroless-v): its versioning needs a regular expression"
+  jq -e '[.packageRules[] | select((.matchDepNames // []) | index("envoyproxy/envoy")) | select(.pinDigests == true)] | length == 1' "$RENOVATEJSON" >/dev/null \
+    || fail "renovate.json does not pin the digest of the Envoy image"
+}
 test_renovate_docker_group() {   # the docker CLI (Dockerfile.base) and the DIND sidecar (launcher) pins are one Renovate group: the integration tests run them together
   command -v jq >/dev/null 2>&1 || fail "this test needs jq"
   jq -e '[.packageRules[] | select((.matchDepNames // []) | index("docker")) | select((.matchDatasources // []) | index("docker")) | select((.groupName // "") | length > 0)] | length == 1' "$RENOVATEJSON" >/dev/null \
@@ -2254,7 +2367,7 @@ mutate() {   # mutate <test> <old> <new> [install.sh]   (literal replacement in 
 }
 run_mutants() {
   local rc=0
-  mutate test_sequence      $'  ${DOCKER:+--init} \\\n' '' || rc=1
+  mutate test_sequence      $'  ${LONG_RUN:+--init} \\\n' '' || rc=1
   mutate test_rootless_user 'POD_USER=0:0' 'POD_USER="$(id -u):$(id -g)"' || rc=1
   mutate test_rootless_user '[ "${POD_USER%%:*}" != 0 ] || [ -z "$A_ROOT_ENV" ]' 'true' || rc=1
   mutate test_rootless_user 'A_FORWARD=; A_ROOT_ENV=IS_SANDBOX=1' 'A_FORWARD=; A_ROOT_ENV=' || rc=1
@@ -2673,6 +2786,69 @@ done' tests/published-base-tag.sh || rc=1
   mutate test_renovate_docker_group $'      "matchDepNames": [\n        "docker"\n      ],\n      "matchDatasources": [\n        "docker"\n      ],\n      "groupName": "docker images"' $'      "matchDepNames": [\n        "dockerx"\n      ],\n      "matchDatasources": [\n        "docker"\n      ],\n      "groupName": "docker images"' renovate.json || rc=1
   mutate test_renovate_docker_group 'dind-rootless@sha256:' 'dind-rootless-sha256:' || rc=1
   mutants_finish || rc=1
+  mutate test_net_allow_sequence 'docker network create --internal "$PROXY_INT"' 'docker network create "$PROXY_INT"' || rc=1
+  mutate test_net_allow_sequence '--read-only --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=256' '--cap-drop=ALL --security-opt=no-new-privileges --pids-limit=256' || rc=1
+  mutate test_net_allow_sequence '--read-only --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=256' '--read-only --security-opt=no-new-privileges --pids-limit=256' || rc=1
+  mutate test_net_allow_sequence '--read-only --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=256' '--read-only --cap-drop=ALL --pids-limit=256' || rc=1
+  mutate test_net_allow_sequence 'DOCKER_FLAGS+=("--network=$PROXY_INT"' 'DOCKER_FLAGS+=("--network=$PROXY_EXT"' || rc=1
+  mutate test_net_allow_sequence 'docker network connect --alias proxy "$PROXY_INT"' 'docker network connect --alias proxy "$PROXY_EXT"' || rc=1
+  mutate test_net_allow_sequence '"-e" "https_proxy=$_px" ' '' || rc=1
+  mutate test_net_allow_sequence '"-e" "HTTP_PROXY=$_px" ' '' || rc=1
+  mutate test_net_allow_sequence '"-e" "NODE_USE_ENV_PROXY=1")' '"-e" "X=1")' || rc=1
+  mutate test_net_allow_sequence '"-e" "NO_PROXY=$_noproxy" "-e" "no_proxy=$_noproxy"' '"-e" "NO_PROXY=$_noproxy"' || rc=1
+  mutate test_net_allow_sequence $'  docker network rm "$PROXY_EXT" >/dev/null 2>&1 || true\n' '' || rc=1
+  mutate test_net_allow_sequence $'  docker network rm "$PROXY_INT" >/dev/null 2>&1 || true\n' '' || rc=1
+  mutate test_net_allow_sequence '  [ -z "$_px" ] || docker rm -f $_px >/dev/null 2>&1 || true' '  true' || rc=1
+  mutate test_net_allow_sequence '  trap cleanup_proxy EXIT' '  true' || rc=1
+  mutate test_net_allow_sequence $'  LONG_RUN=1\n' '' || rc=1
+  mutate test_net_allow_sequence '    -v "$PROXY_DIR/envoy.yaml:/etc/envoy/envoy.yaml:ro" \' '    -v "$PROXY_DIR/envoy.yaml:/etc/envoy/envoy.yaml" \' || rc=1
+  mutate test_net_allow_config '  [ -z "${PROXY_DIR:-}" ] || rm -rf "$PROXY_DIR"' '  true' || rc=1
+  mutate test_net_allow_config '    _tun="$_tun${_tun:+, }\"$_h:443\""' '    _tun="$_tun${_tun:+, }\"$_h:443\", \"$_h:80\""' || rc=1
+  mutate test_net_allow_config '    _pln="$_pln${_pln:+, }\"$_h\", \"$_h:80\""' '    _pln="$_pln${_pln:+, }\"$_h\", \"$_h:80\", \"$_h:443\""' || rc=1
+  mutate test_net_allow_config $'              - match: {connect_matcher: {}}\n                direct_response: {status: 403}\n              - match: {prefix: "/"}\n                route: {cluster: dfp}\n            - name: denied' $'              - match: {prefix: "/"}\n                route: {cluster: dfp}\n            - name: denied' || rc=1
+  mutate test_net_allow_config $'                resolved_address_filter:\n' $'                x_resolved_address_filter:\n' || rc=1
+  mutate test_net_allow_config '                  - {address_prefix: 10.0.0.0, prefix_len: 8}' '' || rc=1
+  mutate test_net_allow_config "| tr '[:upper:]' '[:lower:]')\"" ')"' || rc=1
+  mutate test_net_allow_config '    case "$_seen" in *" $_h "*) continue ;; esac' '    true' || rc=1
+  mutate test_net_allow_config '              domains: ["*"]' '              domains: ["*.invalid"]' || rc=1
+  mutate test_net_allow_agent_hosts '    A_HOSTS="api.anthropic.com claude.ai' '    A_HOSTS="claude.ai' || rc=1
+  mutate test_net_allow_agent_hosts 'A_HOSTS="github.com api.github.com api.githubcopilot.com' 'A_HOSTS="github.com api.github.com' || rc=1
+  mutate test_net_allow_agent_hosts '  [ "${#_allow[@]}" -gt 0 ] || die' '  true || die' || rc=1
+  mutate test_net_allow_validation 'case "${NET:-}" in ""|none|allow) ;; *) die' 'case "${NET:-}" in *) ;; *) die' || rc=1
+  mutate test_net_allow_validation '  [ -z "${PORTS:-}" ] || die "NET=allow and PORTS' '  true || die "NET=allow and PORTS' || rc=1
+  mutate test_net_allow_validation '  [ -z "${DOCKER:-}" ] || die "NET=allow and DOCKER=1' '  true || die "NET=allow and DOCKER=1' || rc=1
+  mutate test_net_allow_validation '    valid_allow_host "$_h" || die' '    true || die' || rc=1
+  mutate test_net_allow_validation '""|*[!A-Za-z0-9.-]*|.*|*.|*..*|-*|*-|*.-*|*-.*)' '""|.*|*.|*..*|-*|*-|*.-*|*-.*)' || rc=1
+  mutate test_net_allow_validation '""|*[!A-Za-z0-9.-]*|.*|*.|*..*|-*|*-|*.-*|*-.*)' '""|*[!A-Za-z0-9.-]*|*.|*..*|-*|*-|*.-*|*-.*)' || rc=1
+  mutate test_net_allow_validation '""|*[!A-Za-z0-9.-]*|.*|*.|*..*|-*|*-|*.-*|*-.*)' '""|*[!A-Za-z0-9.-]*|.*|*..*|-*|*-|*.-*|*-.*)' || rc=1
+  mutate test_net_allow_validation '""|*[!A-Za-z0-9.-]*|.*|*.|*..*|-*|*-|*.-*|*-.*)' '""|*[!A-Za-z0-9.-]*|.*|*.|-*|*-|*.-*|*-.*)' || rc=1
+  mutate test_net_allow_validation '""|*[!A-Za-z0-9.-]*|.*|*.|*..*|-*|*-|*.-*|*-.*)' '""|*[!A-Za-z0-9.-]*|.*|*.|*..*|*-|*.-*|*-.*)' || rc=1
+  mutate test_net_allow_validation '""|*[!A-Za-z0-9.-]*|.*|*.|*..*|-*|*-|*.-*|*-.*)' '""|*[!A-Za-z0-9.-]*|.*|*.|*..*|-*|*.-*|*-.*)' || rc=1
+  mutate test_net_allow_proxy_dead '    [ "$(docker inspect -f '"'"'{{.State.Running}}'"'"' "$PROXY_NAME" 2>/dev/null)" = true ] || proxy_failed "The egress proxy exited during startup."' '    true' || rc=1
+  mutate test_net_allow_term_startup '    case "$_plog" in *"starting main dispatch loop"*) break ;; esac' '    break' || rc=1
+  mutate test_net_allow_term_startup "  trap 'exit 143' TERM; trap 'exit 130' INT; trap 'exit 129' HUP"$'\n  # The allowlist' $'  # The allowlist' || rc=1
+  mutate test_net_allow_term_running 'trap stop_pod TERM INT HUP' 'trap "" TERM INT HUP' || rc=1
+  mutate test_net_allow_double_term $'  # A second Ctrl-C/SIGTERM must not leave the proxy or its networks behind.\n  trap \'\' INT TERM HUP\n' $'  # A second Ctrl-C/SIGTERM must not leave the proxy or its networks behind.\n' || rc=1
+  mutate test_net_default_open 'if [ -z "${LONG_RUN:-}" ]; then' 'if false; then' || rc=1
+  mutate test_pod_environment_net_allow 'Do not try to get around it' 'Try what works' pod-environment.md || rc=1
+  mutate test_pod_environment_net_allow 'A name that is listed but resolves to a' 'A name that resolves to a' pod-environment.md || rc=1
+  mutate test_renovate_envoy_pin '"PROXY_IMAGE=\"(?<depName>envoyproxy/envoy)' '"PROXY_IMAGE=\"(?<depName>envoyproxy/envoyx)' renovate.json || rc=1
+  mutate test_renovate_envoy_pin '"versioningTemplate": "regex:^distroless' '"versioningTemplate": "docker^distroless' renovate.json || rc=1
+  mutate test_renovate_envoy_pin '"envoyproxy/envoy"
+      ],
+      "matchDatasources": [
+        "docker"
+      ],
+      "pinDigests": true' '"envoyproxy/envoy"
+      ],
+      "matchDatasources": [
+        "docker"
+      ],
+      "pinDigests": false' renovate.json || rc=1
+  mutate test_renovate_envoy_pin 'PROXY_IMAGE="envoyproxy/envoy:distroless-v1.40.2@sha256:' 'PROXY_IMAGE="envoyproxy/envoy:distroless-v1.40.2:' || rc=1
+  mutate test_net_allow_valid_hosts 'local LC_ALL=C h="${1#\*.}"' 'local LC_ALL=C h="$1"' || rc=1
+  mutate test_net_allow_validation '  case "$h" in *[!0-9.]*) ;; *) return 1 ;; esac' '  true' || rc=1
+  mutate test_net_allow_valid_hosts '  case "$h" in *[!0-9.]*) ;; *) return 1 ;; esac' '  case "$h" in *) return 1 ;; esac' || rc=1
   return $rc
 }
 

@@ -84,6 +84,8 @@ fi
 #   A_NOUPDATE             NAME=value that turns off the agent's own self-updater (empty: it has none)
 #   A_ENV                  further NAME=value pairs set in the pod
 #   A_FORWARD              host variables that are forwarded when set (token login)
+#   A_HOSTS                the hosts the agent itself needs, always allowed with NET=allow (space-separated; `*.x` is
+#                          every subdomain of x, not x itself); goose has none of its own: the model provider is the user's choice
 #   A_ROOT_ENV             NAME=value set only when the pod runs as uid 0 (rootless Docker), for an agent that
 #                          refuses its auto-approve mode as root: the pod is the sandbox (empty: it has no such check)
 case "$AGENT" in
@@ -93,6 +95,7 @@ case "$AGENT" in
     A_STATE_DIR="$HOME/.claude-pod"; A_CFG_DIR=.claude; A_CFG_FILE=.claude.json; A_EXTRA_DIRS=.agents/skills; A_SKILLS_TARGET=.claude/skills
     A_NOUPDATE=DISABLE_AUTOUPDATER=1; A_ENV=
     A_FORWARD=; A_ROOT_ENV=IS_SANDBOX=1
+    A_HOSTS="api.anthropic.com claude.ai platform.claude.com console.anthropic.com"
     ;;
   copilot)
     A_NAME="Copilot CLI"; A_BIN=copilot; A_SRC=npm; A_PKG=@github/copilot; A_CHANNEL=latest
@@ -100,6 +103,7 @@ case "$AGENT" in
     A_STATE_DIR="$HOME/.copilot-pod"; A_CFG_DIR=.copilot; A_CFG_FILE=.copilot.json; A_EXTRA_DIRS=.agents/skills; A_SKILLS_TARGET=.copilot/skills
     A_NOUPDATE=COPILOT_AUTO_UPDATE=false; A_ENV=
     A_FORWARD="COPILOT_GITHUB_TOKEN GH_TOKEN GITHUB_TOKEN"; A_ROOT_ENV=
+    A_HOSTS="github.com api.github.com api.githubcopilot.com *.githubcopilot.com copilot-proxy.githubusercontent.com"
     ;;
   goose)
     # goose keeps config, data and state in three XDG dirs, so they are pointed into one mounted dir; there is no
@@ -111,6 +115,7 @@ case "$AGENT" in
     A_NOUPDATE=
     A_ENV="XDG_CONFIG_HOME=/home/agent-pod/.goose/config XDG_DATA_HOME=/home/agent-pod/.goose/data XDG_STATE_HOME=/home/agent-pod/.goose/state GOOSE_DISABLE_KEYRING=1 GH_CONFIG_DIR=/home/agent-pod/.config/gh"
     A_FORWARD="GOOSE_PROVIDER GOOSE_MODEL ANTHROPIC_API_KEY OPENAI_API_KEY GOOGLE_API_KEY OPENROUTER_API_KEY"; A_ROOT_ENV=
+    A_HOSTS=
     ;;
 esac
 IMAGE="agent-pod:$AGENT"
@@ -517,6 +522,13 @@ if [ "${NET:-}" = "none" ]; then
   [ -n "${PORTS:-}" ] && die "NET=none and PORTS are mutually exclusive: a no-network container can't publish ports."
   DOCKER_FLAGS+=("--network=none")
 fi
+# NET=allow: see "Egress allowlist" below. Anything but none and allow is refused, because a misspelling (NET=alow)
+# would otherwise leave the network open without a word.
+case "${NET:-}" in ""|none|allow) ;; *) die "NET must be 'none' or 'allow', not '${NET}'." ;; esac
+if [ "${NET:-}" = allow ]; then
+  [ -z "${PORTS:-}" ] || die "NET=allow and PORTS cannot be combined yet (the pod's network has no route out and cannot publish ports)."
+  [ -z "${DOCKER:-}" ] || die "NET=allow and DOCKER=1 cannot be combined yet (the sidecar and its containers would need the proxy too)."
+fi
 
 # Resource Limits (host availability):
 #   Dropping capabilities does NOT stop fork() or memory allocation, so a runaway or malicious
@@ -720,6 +732,176 @@ EOF
     "-e" "DOCKER_HOST=tcp://dind:2376" "-e" "DOCKER_TLS_VERIFY=1" "-e" "DOCKER_CERT_PATH=/certs/client")
 fi
 
+# Egress allowlist (NET=allow, issue #41; the choices and measurements are in docs/egress-proxy.md):
+#   The pod joins an internal Docker network, which has no route out: no direct connection, no DNS, no UDP. The one way out
+#   is a forward proxy (Envoy, below) that is attached to that network as `proxy` and to an ordinary one. It lets through
+#   the hosts of the agent (A_HOSTS) and of NET_ALLOW="host host ..." (`*.example.org` is every subdomain, not the domain
+#   itself) and refuses everything else, IP addresses and names that resolve to a non-public address included. The proxy
+#   variables are set in the pod, so what honours them works for the listed hosts and what ignores them fails closed.
+#   It sees the name of a host, not what is sent: an allowed host that others can write to can still be a channel.
+#   Per-run resources like the sidecar's (RUN_ID in every name, found again by label, removed on every exit path), and
+#   the same background-job path for the pod, so the launcher is still there when it ends.
+#   The image is pinned by digest and kept current by Renovate; the integration tests are what vouches for an update.
+PROXY_IMAGE="envoyproxy/envoy:distroless-v1.40.2@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded"
+# A host name, or `*.` and a host name: letters, digits, hyphens and dots, no empty label, no label that starts or ends with a
+# hyphen, not an IP address. Nothing else gets into the proxy's configuration.
+valid_allow_host() {
+  local LC_ALL=C h="${1#\*.}"
+  [ "${#1}" -le 253 ] || return 1
+  case "$h" in ""|*[!A-Za-z0-9.-]*|.*|*.|*..*|-*|*-|*.-*|*-.*) return 1 ;; esac
+  # Only digits and dots is an IP address (or a part of one), never a name: the proxy refuses addresses, so it is not listed.
+  case "$h" in *[!0-9.]*) ;; *) return 1 ;; esac
+}
+proxy_failed() {
+  local logs
+  logs="$(docker logs "$PROXY_NAME" 2>&1 | tail -n 20 || true)"
+  printf '%s\n' "$logs" >&2
+  die "$1"
+}
+cleanup_proxy() {
+  # A second Ctrl-C/SIGTERM must not leave the proxy or its networks behind.
+  trap '' INT TERM HUP
+  docker rm -f "$POD_NAME" >/dev/null 2>&1 || true
+  _px="$(docker ps -aq --filter "label=agent-pod.run=$RUN_ID" 2>/dev/null || true)"
+  [ -z "$_px" ] || docker rm -f $_px >/dev/null 2>&1 || true
+  docker network rm "$PROXY_INT" >/dev/null 2>&1 || true
+  docker network rm "$PROXY_EXT" >/dev/null 2>&1 || true
+  [ -z "${PROXY_DIR:-}" ] || rm -rf "$PROXY_DIR"
+}
+LONG_RUN=${DOCKER:+1}
+if [ "${NET:-}" = allow ]; then
+  LONG_RUN=1
+  _allow=(); _seen=" "
+  read -r -a _words <<<"$(printf '%s %s' "$A_HOSTS" "${NET_ALLOW:-}" | tr ',\n\t' '   ' | tr '[:upper:]' '[:lower:]')"
+  for _h in ${_words[@]+"${_words[@]}"}; do
+    valid_allow_host "$_h" || die "NET_ALLOW: '$_h' is not a host name (letters, digits, hyphens and dots; '*.example.org' for subdomains)."
+    case "$_seen" in *" $_h "*) continue ;; esac
+    _seen="$_seen$_h "; _allow+=("$_h")
+  done
+  [ "${#_allow[@]}" -gt 0 ] || die "NET=allow needs at least one host: $A_NAME has none of its own, set NET_ALLOW=\"host host ...\"."
+  RUN_ID="$$-$(date +%s)-$RANDOM"
+  PROXY_NAME="agent-pod-proxy-$RUN_ID"
+  PROXY_INT="agent-pod-int-$RUN_ID"
+  PROXY_EXT="agent-pod-ext-$RUN_ID"
+  POD_NAME="agent-pod-run-$RUN_ID"
+  PROXY_DIR=
+  trap cleanup_proxy EXIT
+  trap 'exit 143' TERM; trap 'exit 130' INT; trap 'exit 129' HUP
+  # The allowlist is the configuration: a `tunnel` host for CONNECT (HTTPS, port 443 only), a `plain` host for ordinary
+  # requests (ports 80 and 443 are not mixed: a CONNECT to port 80 is refused), and a catch-all that answers 403. A name
+  # that resolves to a non-public address is refused by resolved_address_filter (503). Generated on the host, readable by
+  # the proxy's user, mounted read-only.
+  _tun=; _pln=
+  for _h in "${_allow[@]}"; do
+    _tun="$_tun${_tun:+, }\"$_h:443\""
+    _pln="$_pln${_pln:+, }\"$_h\", \"$_h:80\""
+  done
+  mkdir -p "${XDG_STATE_HOME:-$HOME/.local/state}/agent-pod/proxy" && PROXY_DIR="$(mktemp -d "${XDG_STATE_HOME:-$HOME/.local/state}/agent-pod/proxy/run.XXXXXX")" \
+    || die "Could not create a directory for the proxy configuration."
+  chmod 755 "$PROXY_DIR"
+  cat >"$PROXY_DIR/envoy.yaml" <<YAML
+static_resources:
+  listeners:
+  - name: proxy
+    address: {socket_address: {address: 0.0.0.0, port_value: 3128}}
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: proxy
+          http_protocol_options: {allow_absolute_url: true}
+          upgrade_configs: [{upgrade_type: CONNECT}]
+          access_log:
+          - name: envoy.access_loggers.stdout
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+              log_format:
+                json_format:
+                  time: "%START_TIME%"
+                  client: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"
+                  method: "%REQ(:METHOD)%"
+                  host: "%REQ(:AUTHORITY)%"
+                  code: "%RESPONSE_CODE%"
+                  flags: "%RESPONSE_FLAGS%"
+                  details: "%RESPONSE_CODE_DETAILS%"
+                  upstream: "%UPSTREAM_HOST%"
+          route_config:
+            name: all
+            virtual_hosts:
+            - name: tunnel
+              domains: [$_tun]
+              routes:
+              - match: {connect_matcher: {}}
+                route: {cluster: dfp, upgrade_configs: [{upgrade_type: CONNECT, connect_config: {}}]}
+              - match: {prefix: "/"}
+                route: {cluster: dfp}
+            - name: plain
+              domains: [$_pln]
+              routes:
+              - match: {connect_matcher: {}}
+                direct_response: {status: 403}
+              - match: {prefix: "/"}
+                route: {cluster: dfp}
+            - name: denied
+              domains: ["*"]
+              routes:
+              - match: {prefix: "/"}
+                direct_response: {status: 403}
+              - match: {connect_matcher: {}}
+                direct_response: {status: 403}
+          http_filters:
+          - name: envoy.filters.http.dynamic_forward_proxy
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_forward_proxy.v3.FilterConfig
+              dns_cache_config: &dns
+                name: dns
+                dns_lookup_family: V4_ONLY
+                resolved_address_filter:
+                  ranges:
+                  - {address_prefix: 0.0.0.0, prefix_len: 8}
+                  - {address_prefix: 10.0.0.0, prefix_len: 8}
+                  - {address_prefix: 100.64.0.0, prefix_len: 10}
+                  - {address_prefix: 127.0.0.0, prefix_len: 8}
+                  - {address_prefix: 169.254.0.0, prefix_len: 16}
+                  - {address_prefix: 172.16.0.0, prefix_len: 12}
+                  - {address_prefix: 192.168.0.0, prefix_len: 16}
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+  - name: dfp
+    lb_policy: CLUSTER_PROVIDED
+    cluster_type:
+      name: envoy.clusters.dynamic_forward_proxy
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.clusters.dynamic_forward_proxy.v3.ClusterConfig
+        dns_cache_config: *dns
+YAML
+  chmod 644 "$PROXY_DIR/envoy.yaml"
+  docker network create --internal "$PROXY_INT" >/dev/null || die "Could not create the pod's network."
+  docker network create "$PROXY_EXT" >/dev/null || die "Could not create the proxy's network."
+  printf '%s●%s Starting egress proxy (%s hosts allowed)...\n' "$BOLD" "$RESET" "${#_allow[@]}" >&2
+  # Read-only, no capabilities, no new privileges, a small /tmp; its user is the image's (65532).
+  docker run -d --name "$PROXY_NAME" --label "agent-pod.run=$RUN_ID" --network "$PROXY_EXT" \
+    --read-only --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=256 --tmpfs /tmp:mode=1777 \
+    -v "$PROXY_DIR/envoy.yaml:/etc/envoy/envoy.yaml:ro" \
+    "$PROXY_IMAGE" >/dev/null \
+    || die "Could not start the egress proxy ($PROXY_IMAGE)."
+  docker network connect --alias proxy "$PROXY_INT" "$PROXY_NAME" >/dev/null || proxy_failed "Could not attach the egress proxy to the pod's network."
+  for _i in $(seq 1 60); do
+    _plog="$(docker logs "$PROXY_NAME" 2>&1 || true)"
+    case "$_plog" in *"starting main dispatch loop"*) break ;; esac
+    [ "$(docker inspect -f '{{.State.Running}}' "$PROXY_NAME" 2>/dev/null)" = true ] || proxy_failed "The egress proxy exited during startup."
+    [ "$_i" = 60 ] && proxy_failed "The egress proxy did not become ready."
+    sleep 1
+  done
+  _px="http://proxy:3128"; _noproxy="localhost,127.0.0.1,::1"
+  # Both spellings: curl ignores an uppercase HTTP_PROXY. Node's fetch reads the variables only with NODE_USE_ENV_PROXY.
+  DOCKER_FLAGS+=("--network=$PROXY_INT" "-e" "HTTP_PROXY=$_px" "-e" "HTTPS_PROXY=$_px" "-e" "http_proxy=$_px" "-e" "https_proxy=$_px" \
+    "-e" "NO_PROXY=$_noproxy" "-e" "no_proxy=$_noproxy" "-e" "NODE_USE_ENV_PROXY=1")
+fi
+
 # Hardening:
 #   --cap-drop=ALL                       Drop all Linux capabilities. An interactive dev shell
 #                                        as an unprivileged user needs none; this closes off
@@ -751,7 +933,7 @@ fi
 # default shell (no command, or a plain `bash`) gets it: other commands, including `bash -c ...`, keep the
 # image's stop signal (SIGTERM).
 STOP_FLAGS=()
-if [ -n "${DOCKER:-}" ] && { [ "$#" -eq 0 ] || { [ "$#" -eq 1 ] && [ "$1" = bash ]; }; }; then
+if [ -n "${LONG_RUN:-}" ] && { [ "$#" -eq 0 ] || { [ "$#" -eq 1 ] && [ "$1" = bash ]; }; }; then
   STOP_FLAGS=(--stop-signal=SIGHUP)
 fi
 AGENT_ENV=()
@@ -763,8 +945,8 @@ if [ -n "$CRED_FILE" ]; then
   AGENT_ENV+=(-e GIT_CONFIG_COUNT=3 -e GIT_CONFIG_KEY_0=credential.helper -e GIT_CONFIG_VALUE_0= -e GIT_CONFIG_KEY_1=credential.helper -e GIT_CONFIG_VALUE_1=/usr/local/bin/git-credential-agent-pod -e GIT_CONFIG_KEY_2=credential.useHttpPath -e GIT_CONFIG_VALUE_2=true)
 fi
 RUN_CMD=(docker run "${DOCKER_FLAGS[@]}" \
-  ${DOCKER:+--name "$POD_NAME"} \
-  ${DOCKER:+--init} \
+  ${LONG_RUN:+--name "$POD_NAME"} \
+  ${LONG_RUN:+--init} \
   ${STOP_FLAGS[@]+"${STOP_FLAGS[@]}"} \
   --cap-drop=ALL \
   --security-opt=no-new-privileges \
@@ -789,7 +971,7 @@ RUN_CMD=(docker run "${DOCKER_FLAGS[@]}" \
 # ended), so the cleanup afterwards isn't racing a pod that still uses the network. The pod's own exit
 # code is kept. The pod gets --init (tini as PID 1) so it actually reacts to that stop signal; a bare
 # shell or node as PID 1 ignores SIGTERM and would only die after the 10s grace period (exit 137).
-if [ -z "${DOCKER:-}" ]; then
+if [ -z "${LONG_RUN:-}" ]; then
   exec "${RUN_CMD[@]}"
 fi
 POD_PID=; STOP_REQUESTED=; POD_SEEN=; POD_GONE=; POD_KILLED=

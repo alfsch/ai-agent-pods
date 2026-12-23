@@ -124,6 +124,14 @@ test that fails without it.
   It runs daily (`43 5 * * *` UTC) and deletes: a scheduled run has no inputs, so the workflow sets `DRY_RUN` to `false` for the
   `schedule` event itself (the script reads an empty value as a dry run) and the defaults apply. GitHub disables scheduled
   workflows after 60 days without repository activity.
+- `NET=allow` (egress allowlist, `docs/egress-proxy.md`) is the sidecar's lifecycle with a proxy instead of a daemon: per-run
+  resources named with `RUN_ID`, the proxy found by the `agent-pod.run` label, `cleanup_proxy` as the `EXIT` trap that ignores
+  INT/TERM/HUP, and the pod in the background job (`LONG_RUN`, set by `DOCKER=1` and by `NET=allow`; without either the launcher
+  still `exec`s docker). The Envoy configuration is generated from names that `valid_allow_host` has accepted (letters, digits,
+  hyphens, dots, `*.` in front): nothing else may reach the YAML. `NET` other than `none` and `allow` is refused on purpose, since
+  a misspelling would leave the network open. `NET=allow` is refused with `PORTS` and with `DOCKER=1` until #83 and #78. The agent
+  hosts (`A_HOSTS`) are not verified with a login. The `CONNECT` rule in the `plain` virtual host, the `resolved_address_filter`
+  and the order of the virtual hosts are what the integration tests measure; keep them when changing the configuration.
 - The agent layer of `Dockerfile` runs `<agent> --version` and installs again (three tries) when that fails: npm can
   succeed while the agent's platform-specific optional package did not download, and the CLI then only says "no platform
   package found" when it runs (seen as a flaky integration test). Do not drop the check or the retries; `install.sh`

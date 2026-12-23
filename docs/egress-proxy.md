@@ -6,6 +6,9 @@ base image (`ghcr.io/alfsch/agent-pod-base`) as the client, not through the laun
 
 ## Decision
 
+Implemented in the launcher as `NET=allow` (#75): `PROXY_IMAGE`, the generated `virtual_hosts` configuration and the run
+lifecycle there follow this note; `tests/integration.sh` runs the matrix below in a real pod.
+
 **Envoy with the allowlist as `virtual_hosts`** (decided by the repository owner after the comparison below),
 pinned by tag and digest:
 
