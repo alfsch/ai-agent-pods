@@ -6,6 +6,11 @@ base image (`ghcr.io/alfsch/agent-pod-base`) as the client, not through the laun
 
 ## Decision
 
+**Open: squid or Envoy.** Both pass every check below, including refusing a name that resolves to a non-public address;
+squid is the one that was tested first and needs the least configuration, Envoy is the one with an official distroless
+image, no capabilities and a structured log (see the comparison). g3proxy also passes but has no official image;
+HAProxy and linkerd2-proxy do not qualify.
+
 **Squid** (`ubuntu/squid`, maintained by Canonical), pinned by tag and digest:
 
 ```
@@ -41,20 +46,26 @@ The same client matrix, run against each proxy in a hardened container (read-onl
 | HTTPS (`CONNECT`) allow / deny by host | **yes** | **yes** | **no** (below) | not applicable | **yes** |
 | other port refused | yes (`Safe_ports`, `SSL_ports`) | yes (in the RBAC regex) | yes | | yes, but **also for `CONNECT` to 80** (one port list for all requests; squid and Envoy allow `CONNECT` on 443 only) |
 | IP literal refused | yes (`ipliteral` rule) | yes (not in the list) | yes (not in the list) | | yes (not in the list) |
-| **name that resolves to a non-public address refused** | **yes** (`dst` ACL) | **no** (below) | yes (`do-resolve`) | | **yes** (`egress_network_filter`, loopback and link-local forbidden by default) |
+| **name that resolves to a non-public address refused** | **yes** (`dst` ACL, `403`) | **yes** (`resolved_address_filter`, `503`; the first attempts below missed it) | yes (`do-resolve`) | | **yes** (`egress_network_filter`, loopback and link-local forbidden by default) |
 | `Host` header different from the URL | the URL decides, `Host` is kept (not checked further) | the URL decides, `Host` is kept (not checked further) | `400` | | the URL decides, `Host` is kept (the documentation says so) |
 | denied-request log | text line, `TCP_DENIED`, from the image's entrypoint | one JSON line per request with `code` and `details: rbac_access_denied_matched_policy[none]`, on stdout | `httplog` line, status `403` | | one `key: value` line per request on stdout: `reason: ForbiddenByRule`, `upstream: host:port`, `method`, `uri`, `rsp_status`; `stage: Created` for a host or port refusal, `Connecting` for an address refusal |
 | allowlist as written by the launcher | one name per line (`.example.org` for a domain) | a regular expression inside generated YAML | a regular expression inside the config | | YAML lists: `exact_match` names and `child_match` parent domains (the parent itself is allowed too) |
 
 **Envoy** (`envoyproxy/envoy:distroless-v1.40.2@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded`,
 official, with `contrib` variants). It passed the whole matrix on the first try with a dynamic forward proxy cluster, an
-RBAC filter for the host and port, and the `CONNECT` matcher. It is the better fit on image size, user and the log, and it
-needs no shell. It cannot refuse a name that resolves to a non-public address with its own means: the dynamic forward proxy
-filter says it "assumes that the upstream is trusted"; an RBAC filter as an **upstream** HTTP filter does not see the
-upstream address (a name resolving to `10.0.2.2` still got through, `503`, the connection was attempted), and the RBAC
-network filter is not registered as an upstream filter (`Didn't find a registered implementation`). Closing that hole needs
-something else in front of it, for example a resolver that drops private answers (dnsmasq `stop-dns-rebind`), which is one
-more container. **If Envoy gains an upstream-address check, it is the better choice.**
+RBAC filter for the host and port, and the `CONNECT` matcher, running with **no** capabilities as user 65532 and with no
+shell in the image. The `DnsCacheConfig` of the dynamic forward proxy has `resolved_address_filter`, a matcher
+(`type.matcher.v3.AddressMatcher`, a list of CIDR ranges) that removes matching addresses from a DNS answer; if nothing is
+left the resolution fails. With it a name resolving to `10.0.2.2` is refused for plain HTTP and for `CONNECT`: `503`, log
+details `dns_resolution_failure{address_denied}`, `upstream: null` (no connection was tried). The client sees `503` and not
+`403`, which the `pod-environment.md` sentence must cover. **Correction:** an earlier version of this note said Envoy could
+not do this. That came from reading the page of the filter ("assumes that the upstream is trusted"), trying an RBAC filter
+as an upstream HTTP filter (it does not see the upstream address) and the RBAC network filter as an upstream filter (not
+registered), and not reading the page of `DnsCacheConfig`, where the field is. The filter was added in a recent release;
+it works in 1.40.2, which is the version tested, so keep the pin.
+
+Remaining costs of Envoy: the allowlist is a regular expression inside generated YAML (the launcher must escape it), the
+configuration is long (about 100 lines, below), memory was not measured, and a block of a private address shows as `503`.
 
 **HAProxy** (`haproxy:3.2-alpine`, 3.2.29). With `http-request do-resolve` it resolves the name itself, so refusing
 private addresses works (a name resolving to `10.0.2.2` got `403`), and it rejects a `Host` header that disagrees with the
@@ -91,7 +102,112 @@ capabilities, native address filter, structured log). Squid is the choice that n
 
 Not measured for any of them: memory, behaviour under load, and the three agents through the proxy.
 
-## Setup used
+### Envoy setup that passed (for comparison with squid's)
+
+```
+docker run -d --name agent-pod-proxy-<run> --network agent-pod-ext-<run> \
+  --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:mode=1777 \
+  -v <envoy.yaml>:/etc/envoy/envoy.yaml:ro envoyproxy/envoy:distroless-v1.40.2
+docker network connect --alias proxy agent-pod-int-<run> agent-pod-proxy-<run>
+```
+
+```yaml
+static_resources:
+  listeners:
+  - name: proxy
+    address: {socket_address: {address: 0.0.0.0, port_value: 3128}}
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: proxy
+          http_protocol_options: {allow_absolute_url: true}
+          upgrade_configs: [{upgrade_type: CONNECT}]
+          access_log:
+          - name: envoy.access_loggers.stdout
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+              log_format:
+                json_format:
+                  time: "%START_TIME%"
+                  client: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"
+                  method: "%REQ(:METHOD)%"
+                  host: "%REQ(:AUTHORITY)%"
+                  code: "%RESPONSE_CODE%"
+                  flags: "%RESPONSE_FLAGS%"
+                  details: "%RESPONSE_CODE_DETAILS%"
+                  upstream: "%UPSTREAM_HOST%"
+          route_config:
+            name: all
+            virtual_hosts:
+            - name: all
+              domains: ["*"]
+              routes:
+              - match: {connect_matcher: {}}
+                route: {cluster: dfp, upgrade_configs: [{upgrade_type: CONNECT, connect_config: {}}]}
+              - match: {prefix: "/"}
+                route: {cluster: dfp}
+          http_filters:
+          - name: envoy.filters.http.rbac
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC
+              rules:
+                action: ALLOW
+                policies:
+                  plain_http:
+                    permissions:
+                    - and_rules:
+                        rules:
+                        - not_rule: {header: {name: ":method", string_match: {exact: CONNECT}}}
+                        - header:
+                            name: ":authority"
+                            string_match:
+                              safe_regex: {regex: "^(pypi\\.org|([a-z0-9-]+\\.)*pythonhosted\\.org|registry\\.npmjs\\.org|github\\.com|([a-z0-9-]+\\.)*nip\\.io)(:(80|443))?$"}
+                    principals: [{any: true}]
+                  tunnel:
+                    permissions:
+                    - and_rules:
+                        rules:
+                        - header: {name: ":method", string_match: {exact: CONNECT}}
+                        - header:
+                            name: ":authority"
+                            string_match:
+                              safe_regex: {regex: "^(pypi\\.org|([a-z0-9-]+\\.)*pythonhosted\\.org|registry\\.npmjs\\.org|github\\.com|([a-z0-9-]+\\.)*nip\\.io):443$"}
+                    principals: [{any: true}]
+          - name: envoy.filters.http.dynamic_forward_proxy
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_forward_proxy.v3.FilterConfig
+              dns_cache_config: &dns
+                name: dns
+                dns_lookup_family: V4_ONLY
+                resolved_address_filter:
+                  ranges:
+                  - {address_prefix: 0.0.0.0, prefix_len: 8}
+                  - {address_prefix: 10.0.0.0, prefix_len: 8}
+                  - {address_prefix: 100.64.0.0, prefix_len: 10}
+                  - {address_prefix: 127.0.0.0, prefix_len: 8}
+                  - {address_prefix: 169.254.0.0, prefix_len: 16}
+                  - {address_prefix: 172.16.0.0, prefix_len: 12}
+                  - {address_prefix: 192.168.0.0, prefix_len: 16}
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+  - name: dfp
+    lb_policy: CLUSTER_PROVIDED
+    cluster_type:
+      name: envoy.clusters.dynamic_forward_proxy
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.clusters.dynamic_forward_proxy.v3.ClusterConfig
+        dns_cache_config: *dns
+```
+
+The `nip.io` alternative in the two regular expressions is only there for the private-name test and is not part of a real
+list. `envoy --mode validate -c <file>` checks a generated file before it is used. The `:authority` regex has to carry the port
+for `CONNECT` (only `:443`) and may carry `:80` or `:443` for plain HTTP; IP literals never match a name regex.
+
+## Setup used (squid)
 
 An `--internal` network (no route out) for the pod and a normal one for the way out. The proxy is attached to both, the
 pod to the internal one only. The pod reaches the proxy by name.
